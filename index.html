@@ -293,6 +293,8 @@ header .brand{justify-content:flex-start}
 /* 메뉴 아이콘 */
 nav.tabs button{display:flex;align-items:center;gap:10px}
 nav.tabs .ti{font-size:17px;flex:none;line-height:1}
+nav.tabs.branches button{padding:11px 14px 11px 16px;border-left:3px solid transparent;border-radius:0 9px 9px 0;background:none;color:var(--navyInk);font-weight:500}
+nav.tabs.branches button[aria-current="true"]{background:#1E3258;border-left-color:#4C8DF6;color:#fff;font-weight:700}
 nav.tabs .tn{flex:1 1 auto;text-align:left;white-space:nowrap}
 nav.tabs .dot{margin-left:auto;flex:none}
 @media (max-width:899px){nav.tabs .tn{flex:none}nav.tabs .dot{margin-left:0}}
@@ -561,15 +563,16 @@ const ADMIN_TABS=[['home','현황','\u{1F4CA}'],['clients','거래처','\u{1F3E2
 function renderTabs(){
   const nav=$('#tabs');
   if(ui.mode==='portal'){
-    if(!isGrouped()){nav.innerHTML='';nav.hidden=true;return}
+    if(!isGrouped()){nav.innerHTML='';nav.hidden=true;nav.classList.remove('branches');return}
+    nav.classList.add('branches');
     const cs=myBranches();
     const tot=cs.reduce((a,c)=>a+newFax(c.id),0);
     nav.hidden=false;
     nav.innerHTML=`<div class="navhd">내 지사 ${cs.length}곳</div>`
-      +`<button data-act="p-all" aria-current="${!!ui.portalAll}"><span class="ti" aria-hidden="true">▦</span><span class="tn">전체 보기</span>${tot?`<span class="dot">${tot}</span>`:''}</button>`
-      +cs.map(c=>`<button data-act="p-client" data-id="${c.id}" aria-current="${!ui.portalAll&&ui.portalClient===c.id}"><span class="ti" aria-hidden="true">●</span><span class="tn">${esc(bshort(c.name))}</span>${newFax(c.id)?`<span class="dot">${newFax(c.id)}</span>`:''}</button>`).join('');
+      +`<button data-act="p-all" aria-current="${!!ui.portalAll}"><span class="tn">전체 보기</span>${tot?`<span class="dot">${tot}</span>`:''}</button>`
+      +cs.map(c=>`<button data-act="p-client" data-id="${c.id}" aria-current="${!ui.portalAll&&(ui.portalClient||me.client_id)===c.id}"><span class="tn">${esc(bshort(c.name))}</span>${newFax(c.id)?`<span class="dot">${newFax(c.id)}</span>`:''}</button>`).join('');
     return}
-  nav.hidden=false;
+  nav.hidden=false;nav.classList.remove('branches');
   const badge={
     toner:S.devices.filter(d=>lowKeys(d).length||S.orders.some(o=>o.device_id===d.id&&o.status==='요청')).length,
     support:S.tickets.filter(t=>t.status==='접수').length,
