@@ -282,6 +282,7 @@ th{font-weight:700;color:#2B4A76;font-size:14px}
 /* 버전 표시 (작게) */
 .ver{font-size:11px;color:#42587D;font-weight:500}
 .ver-f{margin-top:16px;text-align:center;font-size:11px;color:#9AA8BA}
+.navhd{padding:2px 10px 8px;font-size:11px;font-weight:700;letter-spacing:.04em;color:#7D8794}
 header .brand{justify-content:flex-start}
 @media (min-width:900px){
   header .brand{justify-content:center}
@@ -337,7 +338,7 @@ button.tn-cell:hover{border-color:#9DBAD6}
       <button data-mode="portal" aria-pressed="false">고객사 화면</button>
     </div>
     <span class="who" id="who" style="margin-left:auto"></span>
-    <button class="btn sm ghost" data-act="logout">로그아웃</button><span class="ver">v47</span>
+    <button class="btn sm ghost" data-act="logout">로그아웃</button><span class="ver">v48</span>
   </div>
   <nav class="tabs" id="tabs"></nav>
 </header>
@@ -379,7 +380,7 @@ const LOW=20,OUT=5;
 
 let me=null;
 const S={clients:[],devices:[],bills:[],tickets:[],faxes:[],orders:[],requests:[],cats:[],agents:[],profiles:[],docs:[],mails:[]};
-const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxQ:'',faxSel:new Set(),tsel:new Set()};
+const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxQ:'',faxSel:new Set(),tsel:new Set()};
 
 const isAdmin=()=>me&&me.role==='admin';
 const isClientAdmin=()=>me&&me.role==='client'&&me.client_role==='admin';
@@ -451,6 +452,8 @@ async function load(){
     requests:sb.from('service_requests').select('*').order('created_at',{ascending:false}).limit(300),
     cats:sb.from('service_categories').select('*').order('sort'),
     docs:sb.from('client_documents').select('*').order('created_at',{ascending:false}),
+    // 지사끼리 주고받은 전달 기록
+    forwards:sb.from('fax_forwards').select('*').order('created_at',{ascending:false}).limit(3000),
   };
   if(isAdmin()){jobs.agents=sb.from('agents').select('*').order('created_at');jobs.profiles=sb.from('profiles').select('*').order('created_at');jobs.mails=sb.rpc('mail_accounts_list')}
   const keys=Object.keys(jobs);const res=await Promise.all(keys.map(k=>jobs[k]));
@@ -498,7 +501,7 @@ function showLogin(msg=''){
     </form>
     <div class="switch">${up?'이미 계정이 있나요? <button data-act="auth-login">로그인</button>':'처음 오셨나요? <button data-act="auth-signup">고객사 계정 만들기</button>'}</div>
     ${up?'<div class="note" style="margin-top:14px">가입하시면 담당자가 회사를 연결해 드립니다. 연결 전에는 화면이 비어 있을 수 있어요.</div>':''}
-    <div class="ver-f">v47</div>
+    <div class="ver-f">v48</div>
   </div></div></div>`;
   $('#authForm').onsubmit=async e=>{
     e.preventDefault();const f=e.target;f.classList.add('loading');
@@ -557,7 +560,15 @@ async function boot(){
 const ADMIN_TABS=[['home','현황','\u{1F4CA}'],['clients','거래처','\u{1F3E2}'],['devices','장비','\u{1F5A8}\uFE0F'],['billing','검침·청구','\u{1F9FE}'],['toner','토너','\u{1F3A8}'],['support','원격지원','\u{1F6E0}\uFE0F'],['fax','팩스','\u{1F4E0}'],['platform','서비스 확장','\u{1F9E9}'],['accounts','계정','\u{1F464}']];
 function renderTabs(){
   const nav=$('#tabs');
-  if(ui.mode==='portal'){nav.innerHTML='';nav.hidden=true;return}
+  if(ui.mode==='portal'){
+    if(!isGrouped()){nav.innerHTML='';nav.hidden=true;return}
+    const cs=myBranches();
+    const tot=cs.reduce((a,c)=>a+newFax(c.id),0);
+    nav.hidden=false;
+    nav.innerHTML=`<div class="navhd">내 지사 ${cs.length}곳</div>`
+      +`<button data-act="p-all" aria-current="${!!ui.portalAll}"><span class="ti" aria-hidden="true">▦</span><span class="tn">전체 보기</span>${tot?`<span class="dot">${tot}</span>`:''}</button>`
+      +cs.map(c=>`<button data-act="p-client" data-id="${c.id}" aria-current="${!ui.portalAll&&ui.portalClient===c.id}"><span class="ti" aria-hidden="true">●</span><span class="tn">${esc(bshort(c.name))}</span>${newFax(c.id)?`<span class="dot">${newFax(c.id)}</span>`:''}</button>`).join('');
+    return}
   nav.hidden=false;
   const badge={
     toner:S.devices.filter(d=>lowKeys(d).length||S.orders.some(o=>o.device_id===d.id&&o.status==='요청')).length,
@@ -701,6 +712,13 @@ function vSupport(){
   <div class="sec"><div class="sec-h"><h2>완료 ${done.length}건</h2></div><div class="list">${done.length?done.slice(0,30).map(tkItem).join(''):'<div class="empty">완료된 요청이 아직 없어요.</div>'}</div></div>`;
 }
 const FOLDERS=[['inbox','받은 문서'],['archive','보관함'],['trash','휴지통']];
+// --- 묶음 지사 -------------------------------------------------------
+// RLS가 이미 걸러 주므로, S.clients 에 담긴 것이 곧 '내가 볼 수 있는 지사'다.
+const myBranches=()=>S.clients||[];
+const isGrouped=()=>!isAdmin()&&myBranches().length>1;
+const bshort=s=>String(s||'').replace(/^.*?(?=\S+지사)/,'').trim()||String(s||'');
+const bname=id=>{const c=(S.clients||[]).find(x=>x.id===id);return c?bshort(c.name):'다른 지사'};
+const newFax=id=>S.faxes.filter(f=>f.client_id===id&&!f.is_read&&(f.folder||'inbox')!=='trash').length;
 const fsize=n=>n?(n<1024?n+'B':n<1048576?(n/1024).toFixed(1)+'KB':(n/1048576).toFixed(1)+'MB'):'';
 const fext=f=>{const m=(f.file_name||'').match(/\.([a-z0-9]+)$/i);return m?m[1].toUpperCase():(f.file_path||f.file_name?'PDF':'')};
 function faxItem(f,admin){
@@ -718,18 +736,35 @@ async function markRead(ids){
     await Promise.all(ids.slice(i,i+8).map(fid=>sb.rpc('mark_fax_read',{p_id:fid})));
   }
 }
-function faxBox(list,admin){
-  // 평소에는 최근 것만 불러와 화면을 가볍게 둔다.
-  // [전체에서 찾기]를 누르면 서버에 있는 전부를 뒤져 그 결과를 보여준다.
+function faxBox(list,admin,opt){
+  opt=opt||{};
   const src=list;
+  // 지금 보고 있는 범위(지사 한 곳 또는 묶음 전체)
+  const scope=opt.scope||myBranches().map(c=>c.id);
+  const inSc=id=>scope.indexOf(id)>=0;
+  const fwAll=S.forwards||[];
+  const fwIn=fwAll.filter(w=>inSc(w.to_client));
+  const fwOut=fwAll.filter(w=>inSc(w.from_client));
+  const rowsOf=ws=>{const seen={},out=[];ws.forEach(w=>{if(seen[w.fax_id])return;
+    const f=S.faxes.find(x=>x.id===w.fax_id);if(!f)return;seen[w.fax_id]=1;
+    const r={};for(const k in f)r[k]=f[k];r._fw=w;out.push(r)});return out};
+  const isFw=ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out';
+  if(isFw&&!opt.group)ui.faxFolder='inbox';
   const q=(ui.faxQ||'').trim();
-  const fil=src.filter(f=>(f.folder||'inbox')===ui.faxFolder)
+  const base=ui.faxFolder==='fwd_in'?rowsOf(fwIn)
+            :ui.faxFolder==='fwd_out'?rowsOf(fwOut)
+            :src.filter(f=>(f.folder||'inbox')===ui.faxFolder);
+  const fil=base
     .filter(f=>!q||[f.title,f.keyword,f.file_name,f.from_number,f.kind==='email'?'메일':'팩스'].some(v=>(v||'').includes(q)));
-  const cnt=k=>src.filter(f=>(f.folder||'inbox')===k).length;
+  const cnt=k=>k==='fwd_in'?rowsOf(fwIn).length:k==='fwd_out'?rowsOf(fwOut).length
+             :src.filter(f=>(f.folder||'inbox')===k).length;
+  const TABS=FOLDERS.concat(opt.group?[['fwd_in','전달받은'],['fwd_out','전달한']]:[]);
+  // 지사 칸: 전체 보기에서는 늘, 지사 한 곳에서는 전달 칸에서만 보여 준다
+  const showB=opt.branch===true||(opt.branch==='fw'&&isFw);
   const sel=ui.faxSel;const n=fil.filter(f=>sel.has(f.id)).length;
   const dis=n?'':'disabled';
   return `<div class="toolbar">
-    <div class="mode" style="margin:0">${FOLDERS.map(([k,nm])=>`<button data-act="fax-folder" data-v="${k}" aria-pressed="${ui.faxFolder===k}">${nm} ${cnt(k)}</button>`).join('')}</div>
+    <div class="mode" style="margin:0">${TABS.map(([k,nm])=>`<button data-act="fax-folder" data-v="${k}" aria-pressed="${ui.faxFolder===k}">${nm} ${cnt(k)}</button>`).join('')}</div>
     <input id="faxQ" value="${esc(ui.faxQ||'')}" placeholder="문서명·검색어·발신번호 검색" style="flex:1;min-width:160px">
     <button class="btn" data-act="fax-fetch">지금 확인</button>
     ${admin?`<button class="btn" data-act="fax-ai" title="팩스 내용을 읽어 문서명과 검색어를 채워요">제목 자동${n?' '+n:''}</button>`:''}
@@ -737,20 +772,23 @@ function faxBox(list,admin){
     ${(()=>{const un=fil.filter(f=>!f.is_read).length;return un?`<button class="btn" data-act="fax-readall">모두 읽음 ${un}</button>`:''})()}
     <span class="live" title="팩스가 오면 자동으로 올라옵니다"><i></i>실시간</span></div>
   <div class="toolbar" style="margin-bottom:8px">
-    ${ui.faxFolder==='trash'?`<button class="btn sm danger" data-act="fax-bulk" data-v="purge" ${dis}>완전 삭제</button><button class="btn sm" data-act="fax-bulk" data-v="inbox" ${dis}>복원</button>`
+    ${isFw?(ui.faxFolder==='fwd_out'?`<button class="btn sm danger" data-act="fwd-cancel" ${dis}>전달 취소</button>`:'')
+      :ui.faxFolder==='trash'?`<button class="btn sm danger" data-act="fax-bulk" data-v="purge" ${dis}>완전 삭제</button><button class="btn sm" data-act="fax-bulk" data-v="inbox" ${dis}>복원</button>`
       :`<button class="btn sm danger" data-act="fax-bulk" data-v="trash" ${dis}>삭제</button>
     <button class="btn sm" data-act="fax-bulk" data-v="${ui.faxFolder==='archive'?'inbox':'archive'}" ${dis}>${ui.faxFolder==='archive'?'받은문서로':'보관함으로'}</button>`}
+    ${opt.group&&ui.faxFolder!=='fwd_in'?`<button class="btn sm" data-act="fax-fwd" ${dis}>다른 지사로 전달</button>`:''}
     <button class="btn sm" data-act="fax-bulk" data-v="read" ${dis}>읽음</button>
     <button class="btn sm" data-act="fax-bulk" data-v="mail" ${dis}>메일 발송</button>
     <button class="btn sm primary" data-act="fax-bulk" data-v="down" ${dis}>다운로드</button>
     <span style="font-size:13px;color:var(--muted)">${n?n+'건 선택됨':'문서를 선택하세요'}</span></div>
   <div class="scroll"><table class="faxtable"><thead><tr>
     <th style="width:34px"><input type="checkbox" data-fax-all ${fil.length&&n===fil.length?'checked':''} aria-label="전체 선택"></th>
-    <th>구분</th><th>발신자정보</th><th style="min-width:180px">문서명</th><th style="min-width:150px">검색어</th>
+    <th>구분</th>${showB?'<th>지사</th>':''}<th>발신자정보</th><th style="min-width:180px">문서명</th><th style="min-width:150px">검색어</th>
     <th>기능</th><th>크기(KB)</th><th>확장</th><th>수신한 날짜</th></tr></thead><tbody>
   ${fil.length?fil.map(f=>`<tr>
     <td><input type="checkbox" data-fax-sel="${f.id}" ${sel.has(f.id)?'checked':''} aria-label="선택"></td>
     <td>${f.kind==='email'?'<span class="pill mail">메일</span>':'<span class="pill fax">팩스</span>'}${!f.is_read?' <span class="pill new">새</span>':''}${admin?`<div style="margin-top:4px">${f.client_id?esc(cname(f.client_id)):`<select data-fax-client="${f.id}" aria-label="거래처 지정" style="padding:4px 6px;border:1px solid var(--magenta);border-radius:7px;background:var(--sheet);font-size:12px"><option value="">거래처 지정</option>${S.clients.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>`}</div>`:''}</td>
+    ${showB?`<td style="white-space:nowrap">${esc(bname(f.client_id))}${f._fw?`<div style="font-size:11px;color:var(--muted)">→ ${esc(bname(f._fw.to_client))}</div>`:''}</td>`:''}
     <td>${esc(f.from_number||'-')}</td>
     <td><input data-fax-title="${f.id}" value="${esc(f.title||'')}" placeholder="제목을 입력해 주세요"></td>
     <td><input data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="담당자·거래처"></td>
@@ -800,8 +838,52 @@ function vDeviceFocus(d){
   <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn primary" data-act="p-ticket">고장·문제 신고</button><button class="btn" data-act="toner-req" data-id="${d.id}">토너 요청</button></div>
   <div class="note">신고하시면 담당자가 확인 후 연락드려요.</div></div>`;
 }
+function vPortalAll(){
+  const cs=myBranches();
+  const ids=cs.map(c=>c.id);
+  const faxes=S.faxes.filter(f=>ids.indexOf(f.client_id)>=0);
+  const devs=S.devices.filter(d=>ids.indexOf(d.client_id)>=0);
+  const unread=faxes.filter(f=>!f.is_read&&(f.folder||'inbox')!=='trash').length;
+  const low=devs.filter(d=>lowKeys(d).length).length;
+  const fwIn=(S.forwards||[]).filter(w=>ids.indexOf(w.to_client)>=0).length;
+  return `<div class="phead"><div class="l"><h1>내 지사 ${cs.length}곳</h1>
+    <p class="sub">${cs.map(c=>esc(bshort(c.name))).join(' · ')}</p></div></div>
+  <div class="stats">
+    <button class="stat ${unread?'alert':''}" data-act="p-all"><div class="v">${nf(unread)}건</div><div class="k">안 읽은 팩스</div></button>
+    <button class="stat"><div class="v">${nf(faxes.length)}건</div><div class="k">전체 문서</div></button>
+    <button class="stat ${low?'alert':''}"><div class="v">${low}대</div><div class="k">토너 부족</div></button>
+    <button class="stat"><div class="v">${nf(fwIn)}건</div><div class="k">전달받은 문서</div></button>
+  </div>
+  <div class="sec"><div class="sec-h"><h2>지사별 현황</h2></div>
+    <div class="list">${cs.map(c=>{
+      const fx=faxes.filter(f=>f.client_id===c.id);
+      const un=fx.filter(f=>!f.is_read&&(f.folder||'inbox')!=='trash').length;
+      const dv=devs.filter(d=>d.client_id===c.id);
+      return `<div class="item"><div class="main"><div class="t">${esc(bshort(c.name))} ${un?`<span class="pill new">새 팩스 ${un}</span>`:''}</div>
+      <div class="m">문서 ${nf(fx.length)}건 · 장비 ${dv.length}대${dv.filter(d=>lowKeys(d).length).length?' · 토너 부족 '+dv.filter(d=>lowKeys(d).length).length+'대':''}</div></div>
+      <div class="acts"><button class="btn sm" data-act="p-client" data-id="${c.id}">이 지사 보기</button></div></div>`}).join('')}</div></div>
+  <div class="sec"><div class="sec-h"><h2>팩스 수신함 (전체)</h2></div>
+    ${faxBox(faxes,false,{branch:true,group:true,scope:ids})}</div>`;
+}
+function fwdForm(ids){
+  const own={};ids.forEach(i=>{const f=S.faxes.find(x=>x.id===i);if(f)own[f.client_id]=1});
+  const ow=Object.keys(own);
+  const from=ui.portalAll?(ow.length===1?ow[0]:null):(ui.portalClient||me.client_id);
+  const cs=myBranches().filter(c=>c.id!==from);
+  if(!cs.length){toast('전달할 다른 지사가 없어요');return}
+  openForm(`선택한 ${ids.length}건을 다른 지사로 전달`,[
+    {k:'to',label:'받을 지사',type:'select',req:true,options:cs.map(c=>[c.id,bshort(c.name)])},
+    {k:'memo',label:'메모 (선택)',ph:'예) 금천지사 담당 건입니다'}],{},
+    async x=>{
+      const got=await q(sb.rpc('fax_forward',{p_ids:ids,p_to_client:x.to,p_memo:x.memo}));
+      ui.faxSel.clear();
+      toast((got||0)+'건을 전달했어요');
+    },{submit:'전달하기',intro:'원본은 지금 지사에 그대로 남고, 받는 지사에서도 같은 문서를 볼 수 있게 됩니다.'});
+}
 function vPortal(){
-  const cid=isAdmin()?(ui.portalClient&&S.clients.find(c=>c.id===ui.portalClient)?ui.portalClient:(S.clients[0]||{}).id):me.client_id;
+  if(isGrouped()&&ui.portalAll)return vPortalAll();
+  const cid=isAdmin()?(ui.portalClient&&S.clients.find(c=>c.id===ui.portalClient)?ui.portalClient:(S.clients[0]||{}).id)
+    :(ui.portalClient&&S.clients.find(c=>c.id===ui.portalClient)?ui.portalClient:me.client_id);
   if(!cid)return `<h1>고객사 화면</h1><div class="sec"><div class="empty">거래처가 등록되면 고객사 화면을 미리 볼 수 있어요.</div></div>`;
   ui.portalClient=cid;
   if(ui.deviceView){const fd=S.devices.find(x=>x.id===ui.deviceView&&x.client_id===cid);if(fd)return vDeviceFocus(fd);ui.deviceView=null}
@@ -822,7 +904,7 @@ function vPortal(){
   <div class="pcols">
    <div class="pcol">
     <div class="sec">${devs.length?devs.map(d=>`${devs.length>1?`<div class="devt">${esc(d.model)} <span>${esc(d.location||'')}</span></div>`:''}${tonerBlock(d,true)}`).join(''):'<div class="empty">설치된 장비가 없어요.</div>'}</div>
-    <div class="sec"><div class="sec-h"><h2>팩스 수신함</h2>${unread?`<span class="pill new">새 팩스 ${unread}</span>`:''}</div>${faxBox(faxes,false)}</div>
+    <div class="sec"><div class="sec-h"><h2>팩스 수신함</h2>${unread?`<span class="pill new">새 팩스 ${unread}</span>`:''}</div>${faxBox(faxes,false,isGrouped()?{group:true,branch:'fw',scope:[cid]}:{})}</div>
    </div>
    <div class="pcol">
     ${meters(mono,color,'장',' col',noteM,noteC)}
@@ -1328,6 +1410,17 @@ document.addEventListener('click',async e=>{
         toast(gone+'건을 완전히 삭제했어요');await load()},true);break}
       for(const fid of ids)await q(sb.rpc('fax_update',{p_id:fid,p_title:null,p_keyword:null,p_folder:v}));
       ui.faxSel.clear();toast(v==='trash'?'휴지통으로 옮겼어요':v==='archive'?'보관함으로 옮겼어요':'받은 문서로 옮겼어요');await load();break}
+    case'p-all':ui.portalAll=true;ui.faxSel.clear();render();break;
+    case'p-client':ui.portalAll=false;ui.portalClient=id;ui.faxSel.clear();
+      if(ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out')ui.faxFolder='inbox';
+      render();break;
+    case'fax-fwd':{const ids=[...ui.faxSel];if(!ids.length)break;fwdForm(ids);break}
+    case'fwd-cancel':{const ids=[...ui.faxSel];if(!ids.length)break;
+      const ws=(S.forwards||[]).filter(w=>ids.indexOf(w.fax_id)>=0&&myBranches().some(c=>c.id===w.from_client));
+      if(!ws.length){toast('취소할 전달 기록이 없어요');break}
+      ask(`선택한 ${ws.length}건의 전달을 취소합니다.\n받은 지사에서는 더 이상 보이지 않습니다.`,'전달 취소',async()=>{
+        await q(sb.rpc('fax_forward_cancel',{p_ids:ws.map(w=>w.id)}));
+        ui.faxSel.clear();toast('전달을 취소했어요');await load()},true);break}
     case'fax-mail':mailForm([id]);break;
     case'fax-down':{const f=S.faxes.find(x=>x.id===id);if(!f)break;
       const name=f.file_name||((f.title||'fax')+'.pdf');
