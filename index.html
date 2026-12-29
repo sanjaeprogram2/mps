@@ -311,6 +311,7 @@ button.tn-cell:hover{border-color:#9DBAD6}
 
 .pill.fax{background:var(--key);color:#fff}
 .pill.mail{background:var(--chip);color:#2B4A76;border:1px solid #C3D3E6}
+.pill.comwel{background:#1F6B4A;color:#fff}
 /* 실시간 표시 */
 .btn.danger-solid{background:var(--magenta);border-color:var(--magenta);color:#fff}
 .live{display:inline-flex;align-items:center;gap:7px;background:#E4F5EE;border:1px solid #A9DCC8;border-radius:999px;padding:6px 14px;font-size:14px;font-weight:700;color:#0F6B4B;white-space:nowrap}
@@ -382,7 +383,7 @@ const LOW=20,OUT=5;
 
 let me=null;
 const S={clients:[],devices:[],bills:[],tickets:[],faxes:[],orders:[],requests:[],cats:[],agents:[],profiles:[],docs:[],mails:[],erpForward:[]};
-const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxQ:'',faxSel:new Set(),tsel:new Set()};
+const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxKind:'',faxQ:'',faxSel:new Set(),tsel:new Set()};
 
 const isAdmin=()=>me&&me.role==='admin';
 const isClientAdmin=()=>me&&me.role==='client'&&me.client_role==='admin';
@@ -428,12 +429,14 @@ async function faxBody(id){
 // 팩스는 쌓인 것을 전부 가져온다. 서버가 한 번에 주는 줄 수가 정해져 있어 나눠 받아 잇는다.
 // PDF 본문(file_data)은 빼고 목록에 쓰는 칸만 받는다. 안 그러면 한 번에 수십 MB가 된다.
 const FAX_COLS='id,client_id,device_id,kind,from_number,pages,title,keyword,file_name,file_path,size_bytes,source,folder,is_read,received_at';
+const FAX_COLS_MAIL=FAX_COLS+',mail_from,mail_subject';
 async function allFaxes(){
   const STEP=1000, CAP=50000;
-  let out=[], from=0;
+  let out=[], from=0, cols=FAX_COLS_MAIL;
   for(;;){
-    const {data,error}=await sb.from('faxes').select(FAX_COLS)
+    let {data,error}=await sb.from('faxes').select(cols)
       .order('received_at',{ascending:false}).range(from,from+STEP-1);
+    if(error&&cols===FAX_COLS_MAIL){cols=FAX_COLS;from=0;out=[];continue}
     if(error)return {data:null,error};
     out=out.concat(data||[]);
     if(!data||data.length<STEP||out.length>=CAP)break;
@@ -731,8 +734,11 @@ const bname=id=>{const c=(S.clients||[]).find(x=>x.id===id);return c?bshort(c.na
 const newFax=id=>S.faxes.filter(f=>f.client_id===id&&!f.is_read&&(f.folder||'inbox')!=='trash').length;
 const fsize=n=>n?(n<1024?n+'B':n<1048576?(n/1024).toFixed(1)+'KB':(n/1048576).toFixed(1)+'MB'):'';
 const fext=f=>{const m=(f.file_name||'').match(/\.([a-z0-9]+)$/i);return m?m[1].toUpperCase():(f.file_path||f.file_name?'PDF':'')};
+const faxKindKey=f=>f&&f.kind==='comwel'?'comwel':f&&f.kind==='email'?'email':'fax';
+const faxKindLabel=f=>faxKindKey(f)==='comwel'?'공단메일':faxKindKey(f)==='email'?'메일':'팩스';
+const faxKindPill=f=>{const k=faxKindKey(f);return `<span class="pill ${k}">${faxKindLabel(f)}</span>`};
 function faxItem(f,admin){
-  return `<div class="item"><div class="main"><div class="t">${esc(f.title||f.file_name||'제목 없음')} ${!f.is_read?'<span class="pill new">새 팩스</span>':''}${f.source==='agent'?'<span class="pill">자동 수신</span>':''}</div>
+  return `<div class="item"><div class="main"><div class="t">${esc(f.title||f.file_name||'제목 없음')} ${faxKindPill(f)} ${!f.is_read?'<span class="pill new">새 팩스</span>':''}${f.source==='agent'?'<span class="pill">자동 수신</span>':''}</div>
   <div class="faxrow"><input data-fax-title="${f.id}" value="${esc(f.title||'')}" placeholder="문서명을 입력하세요" aria-label="문서명">
   <input data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="검색어 (담당자·거래처)" aria-label="검색어"></div>
   <div class="m">${admin?esc(cname(f.client_id))+' · ':''}${f.from_number?esc(f.from_number)+' · ':''}${dt(f.received_at)}${f.size_bytes?' · '+fsize(f.size_bytes):''}${fext(f)?' · '+fext(f):''}</div></div>
@@ -765,7 +771,8 @@ function faxBox(list,admin,opt){
             :ui.faxFolder==='fwd_out'?rowsOf(fwOut)
             :src.filter(f=>(f.folder||'inbox')===ui.faxFolder);
   const fil=base
-    .filter(f=>!q||[f.title,f.keyword,f.file_name,f.from_number,f.kind==='email'?'메일':'팩스'].some(v=>(v||'').includes(q)));
+    .filter(f=>!ui.faxKind||faxKindKey(f)===ui.faxKind)
+    .filter(f=>!q||[f.title,f.keyword,f.file_name,f.from_number,f.mail_from,f.mail_subject,faxKindLabel(f)].some(v=>(v||'').includes(q)));
   const cnt=k=>k==='fwd_in'?rowsOf(fwIn).length:k==='fwd_out'?rowsOf(fwOut).length
              :src.filter(f=>(f.folder||'inbox')===k).length;
   const TABS=FOLDERS.concat(opt.group?[['fwd_in','전달받은'],['fwd_out','전달한']]:[]);
@@ -775,6 +782,7 @@ function faxBox(list,admin,opt){
   const dis=n?'':'disabled';
   return `<div class="toolbar">
     <div class="mode" style="margin:0">${TABS.map(([k,nm])=>`<button data-act="fax-folder" data-v="${k}" aria-pressed="${ui.faxFolder===k}">${nm} ${cnt(k)}</button>`).join('')}</div>
+    <div class="mode" style="margin:0">${[['','전체'],['fax','팩스'],['email','메일'],['comwel','공단메일']].map(([k,nm])=>`<button data-act="fax-kind" data-v="${k}" aria-pressed="${(ui.faxKind||'')===k}">${nm}</button>`).join('')}</div>
     <input id="faxQ" value="${esc(ui.faxQ||'')}" placeholder="문서명·검색어·발신번호 검색" style="flex:1;min-width:160px">
     <button class="btn" data-act="fax-fetch">지금 확인</button>
     ${admin?`<button class="btn" data-act="fax-ai" title="팩스 내용을 읽어 문서명과 검색어를 채워요">제목 자동${n?' '+n:''}</button>`:''}
@@ -797,9 +805,9 @@ function faxBox(list,admin,opt){
     <th>기능</th><th>크기(KB)</th><th>확장</th><th>수신한 날짜</th></tr></thead><tbody>
   ${fil.length?fil.map(f=>`<tr>
     <td><input type="checkbox" data-fax-sel="${f.id}" ${sel.has(f.id)?'checked':''} aria-label="선택"></td>
-    <td>${f.kind==='email'?'<span class="pill mail">메일</span>':'<span class="pill fax">팩스</span>'}${!f.is_read?' <span class="pill new">새</span>':''}${admin?`<div style="margin-top:4px">${f.client_id?esc(cname(f.client_id)):`<select data-fax-client="${f.id}" aria-label="거래처 지정" style="padding:4px 6px;border:1px solid var(--magenta);border-radius:7px;background:var(--sheet);font-size:12px"><option value="">거래처 지정</option>${S.clients.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>`}</div>`:''}</td>
+    <td>${faxKindPill(f)}${!f.is_read?' <span class="pill new">새</span>':''}${admin?`<div style="margin-top:4px">${f.client_id?esc(cname(f.client_id)):`<select data-fax-client="${f.id}" aria-label="거래처 지정" style="padding:4px 6px;border:1px solid var(--magenta);border-radius:7px;background:var(--sheet);font-size:12px"><option value="">거래처 지정</option>${S.clients.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>`}</div>`:''}</td>
     ${showB?`<td style="white-space:nowrap">${esc(bname(f.client_id))}${f._fw?`<div style="font-size:11px;color:var(--muted)">→ ${esc(bname(f._fw.to_client))}</div>`:''}</td>`:''}
-    <td>${esc(f.from_number||'-')}</td>
+    <td>${esc(f.kind==='comwel'?(f.mail_from||f.from_number||'-'):(f.from_number||'-'))}</td>
     <td><input data-fax-title="${f.id}" value="${esc(f.title||'')}" placeholder="제목을 입력해 주세요"></td>
     <td><input data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="담당자·거래처"></td>
     <td style="white-space:nowrap">${(f.file_path||f.file_name)?`<button class="btn sm" data-act="fax-open" data-id="${f.id}">보기</button> <button class="btn sm" data-act="fax-down" data-id="${f.id}">저장</button>`:'-'}</td>
@@ -816,12 +824,12 @@ function vFax(){
   const on=(S.erpForward||[]).filter(x=>x.enabled).length;
   return `<h1>팩스</h1><p class="sub">메일로 들어온 팩스가 자동으로 쌓여요. 문서명과 검색어를 적어 두면 나중에 찾기 쉬워요.</p>
   ${un?`<div class="note" style="margin:0 0 12px">거래처가 정해지지 않은 팩스 ${un}건이 있어요. 표의 [거래처 지정]에서 골라 주면 그 회사 화면에 바로 보여요.</div>`:''}
-  <div class="note" style="margin:0 0 12px">공정ERP 자동 전송은 거래처에서 지사별로 켭니다. 기본은 꺼짐이며, 켠 뒤에 들어온 문서만 보냅니다. 지금 켜진 지사 ${on}곳.</div>
+  <div class="note" style="margin:0 0 12px">공정ERP 자동 전송은 거래처에서 지사별로 켭니다. 기본은 꺼짐이며, 켠 뒤에 들어온 문서만 보냅니다. 지금 켜진 지사 ${on}곳. 보낸사람이 comwel.or.kr 이면 공단메일로 표시합니다.</div>
   <div class="sec">${faxBox(S.faxes,true)}</div>`;
 }
 function erpFwdView(cid){
   const on=erpOn(cid);
-  openView(`${cname(cid)} 공정ERP 전송`,`<p class="sub" style="margin-bottom:12px">이 지사에서 새로 받은 팩스·스캔 PDF를 공정ERP로 보냅니다. 기본값은 꺼짐입니다. 켜기 전에 들어온 문서는 보내지 않습니다.</p>
+  openView(`${cname(cid)} 공정ERP 전송`,`<p class="sub" style="margin-bottom:12px">이 지사에서 새로 받은 팩스·스캔 PDF와 공단메일을 공정ERP로 보냅니다. 기본값은 꺼짐입니다. 켜기 전에 들어온 문서는 보내지 않습니다.</p>
   <div class="sec"><div class="m">현재 상태: <b>${on?'켜짐':'꺼짐'}</b></div>
   <div class="row-end" style="margin-top:12px">
     ${on?`<button class="btn danger" data-act="erp-fwd-set" data-id="${cid}" data-v="0">전송 끄기</button>`
@@ -1015,6 +1023,23 @@ function b64url(data,name){
 }
 function openView(title,html,noClose){$('#sheetTitle').textContent=title;$('#sheetForm').innerHTML='';$('#sheetView').innerHTML=html+(noClose?'':`<div class="row-end"><button class="btn primary" data-close>닫기</button></div>`);sheet.hidden=false}
 // 문서를 보면서 바로 문서명을 고칠 수 있는 창. 창을 닫았다 다시 들어올 필요가 없다.
+async function openComwel(f){
+  let body='';
+  try{
+    const {data}=await sb.from('faxes').select('mail_body,mail_subject,mail_from').eq('id',f.id).maybeSingle();
+    if(data){f={...f,...data};body=data.mail_body||''}
+  }catch(_){}
+  let atts=[];
+  try{
+    const r=await sb.rpc('fax_attachments_list',{p_fax_id:String(f.id)});
+    if(!r.error)atts=r.data||[];
+  }catch(_){}
+  openView(f.mail_subject||f.title||'공단메일',`<p class="sub" style="margin-bottom:8px">보낸사람 ${esc(f.mail_from||f.from_number||'-')} · ${esc(dt(f.received_at))}</p>
+  <div class="sec" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(body||'(본문 없음)')}</div>
+  <div class="sec"><div class="sec-h"><h2>첨부 ${atts.length}개</h2></div>
+  ${atts.length?atts.map(a=>`<div class="item"><div class="main"><div class="t">${esc(a.file_name)}</div><div class="m">${esc(a.content_type||'')} ${a.size_bytes?fsize(a.size_bytes):''}</div></div>
+  <div class="acts"><button class="btn sm" data-act="comwel-down" data-id="${esc(a.file_path)}" data-v="${esc(a.file_name)}">저장</button></div></div>`).join(''):'<div class="empty">첨부가 없어요.</div>'}</div>`);
+}
 function faxViewer(f,url){
   faxViewUrl=url;
   const b=sheet.querySelector('.sheet-body');if(b)b.classList.add('wide');
@@ -1355,6 +1380,7 @@ document.addEventListener('click',async e=>{
       const btn=a;btn.disabled=true;btn.textContent='확인 중…';
       let ok=false,msg='',lines=[],saved=0;
       try{
+        try{await sb.functions.invoke('capture-comwel-mail')}catch(_){}
         const r=await sb.functions.invoke('fetch-fax-mail');
         try{await sb.functions.invoke('forward-fax-erp',{headers:{'x-background':'1'}})}catch(_){}
         if(r.error){
@@ -1408,6 +1434,7 @@ document.addEventListener('click',async e=>{
     case'reload':{const b2=a;b2.disabled=true;b2.textContent='확인 중…';
       try{
         // 메일함을 지금 확인하도록 요청 (결과는 기다리지 않음)
+        try{await sb.functions.invoke('capture-comwel-mail',{headers:{'x-background':'1'}})}catch(_){}
         try{await sb.functions.invoke('fetch-fax-mail',{headers:{'x-background':'1'}})}catch(_){}
         try{await sb.functions.invoke('forward-fax-erp',{headers:{'x-background':'1'}})}catch(_){}
         await new Promise(r=>setTimeout(r,4000));
@@ -1416,6 +1443,7 @@ document.addEventListener('click',async e=>{
       }catch(err){toast(errMsg(err))}
       break}
     case'fax-folder':ui.faxFolder=v;ui.faxSel.clear();render();break;
+    case'fax-kind':ui.faxKind=v||'';ui.faxSel.clear();render();break;
     case'fax-readall':{const q2=(ui.faxQ||'').trim();
       const src=(ui.mode==='portal'?S.faxes.filter(f=>f.client_id===ui.portalClient):S.faxes);
       const un=src.filter(f=>(f.folder||'inbox')===ui.faxFolder&&!f.is_read)
@@ -1454,6 +1482,7 @@ document.addEventListener('click',async e=>{
         await q(sb.rpc('fax_forward_cancel',{p_ids:ws.map(w=>w.id)}));
         ui.faxSel.clear();toast('전달을 취소했어요');await load()},true);break}
     case'fax-mail':mailForm([id]);break;
+    case'comwel-down':{const {data,error}=await sb.storage.from('faxes').createSignedUrl(id,600,{download:v||'attach'});if(error)throw error;const a2=document.createElement('a');a2.href=data.signedUrl;a2.download=v||'attach';a2.click();break}
     case'fax-down':{const f=S.faxes.find(x=>x.id===id);if(!f)break;
       const name=f.file_name||((f.title||'fax')+'.pdf');
       const body=await faxBody(id);
@@ -1465,6 +1494,7 @@ document.addEventListener('click',async e=>{
       else{await q(sb.rpc('fax_update',{p_id:id,p_title:null,p_keyword:null,p_folder:v}));toast(v==='archive'?'보관함으로 옮겼어요':'받은 문서로 옮겼어요')}
       await load();break}
     case'fax-open':{const f=S.faxes.find(x=>x.id===id);if(!f)break;
+      if(f.kind==='comwel'){await openComwel(f);if(!f.is_read){await sb.rpc('mark_fax_read',{p_id:id});await load()}break}
       const body=await faxBody(id);
       if(body){const bin=atob(body);const arr=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);
         const type=/\.(jpe?g|png)$/i.test(f.file_name||'')?'image/'+(/\.png$/i.test(f.file_name)?'png':'jpeg'):/\.tiff?$/i.test(f.file_name||'')?'image/tiff':'application/pdf';

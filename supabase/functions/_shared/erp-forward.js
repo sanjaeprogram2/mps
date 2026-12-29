@@ -1,8 +1,9 @@
-/** MPS 팩스 PDF → 공정ERP 전송 공통 로직. 메일함(POP3)은 다루지 않는다. */
+/** MPS 팩스·공단메일 → 공정ERP 전송. 형식은 ERP PR #317 JSON+base64 와 같다. 메일함(POP3)은 다루지 않는다. */
 
 export const DEFAULT_INTAKE_PATH = "/api/intake/v1/fax";
 export const MAX_ATTEMPTS = 8;
 export const RETRY_SECONDS = [60, 300, 900, 1800, 3600, 7200, 14400, 28800];
+export const MAX_COMWEL_ATTACHMENTS = 20;
 
 const te = new TextEncoder();
 
@@ -14,11 +15,14 @@ export function resolveIntakeUrl(raw) {
 }
 
 export function classifyKind(fax) {
+  if (fax?.kind === "comwel" || fax?.kind === "공단메일") return "공단메일";
   const blob = `${fax?.title || ""} ${fax?.file_name || ""} ${fax?.keyword || ""}`;
-  if (/스캔|scan/i.test(blob)) return "scan";
-  if (fax?.kind === "email") return "email";
-  if (fax?.kind === "scan") return "scan";
+  if (fax?.kind === "scan" || /스캔|scan/i.test(blob)) return "scan";
   return "fax";
+}
+
+export function isComwelFax(fax) {
+  return classifyKind(fax) === "공단메일";
 }
 
 export function isPdfFax(fax) {
@@ -26,6 +30,12 @@ export function isPdfFax(fax) {
   if (name.includes(".pdf")) return true;
   if (!fax?.file_name && fax?.file_path) return true;
   return false;
+}
+
+export function branchForErp(name) {
+  const s = String(name || "").trim();
+  const m = s.match(/(\S+지사)/);
+  return m ? m[1] : s;
 }
 
 export function shouldEnqueue(fax, setting) {
@@ -38,6 +48,7 @@ export function shouldEnqueue(fax, setting) {
   if (!Number.isFinite(received) || !Number.isFinite(since) || received < since) {
     return { ok: false, reason: "before_enable" };
   }
+  if (isComwelFax(fax)) return { ok: true, reason: "ok" };
   if (!isPdfFax(fax)) return { ok: false, reason: "not_pdf" };
   return { ok: true, reason: "ok" };
 }
@@ -81,31 +92,47 @@ function concatBytes(parts) {
   return out;
 }
 
-export function buildFaxMultipart(fields, pdfBytes, filename = "fax.pdf", boundary = "mpsfaxboundary") {
-  const order = [
-    "mps_document_id",
-    "branch",
-    "from_number",
-    "received_at",
-    "kind",
-  ];
-  const chunks = [];
-  for (const name of order) {
-    const value = fields[name] == null ? "" : String(fields[name]);
-    chunks.push(te.encode(
-      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
-    ));
+export function bytesToBase64(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
   }
-  const safeName = String(filename || "fax.pdf").replace(/["\r\n]/g, "_");
-  chunks.push(te.encode(
-    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: application/pdf\r\n\r\n`,
-  ));
-  chunks.push(pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes));
-  chunks.push(te.encode(`\r\n--${boundary}--\r\n`));
+  return btoa(bin);
+}
+
+export function encodeJsonBody(payload) {
+  return te.encode(JSON.stringify(payload));
+}
+
+export function buildFaxPayload(fields, pdfBytes) {
   return {
-    boundary,
-    contentType: `multipart/form-data; boundary=${boundary}`,
-    body: concatBytes(chunks),
+    mps_doc_id: String(fields.mps_doc_id || ""),
+    kind: fields.kind === "scan" ? "scan" : "fax",
+    branch: String(fields.branch || ""),
+    fax_from: String(fields.fax_from || ""),
+    received_at: String(fields.received_at || ""),
+    filename: String(fields.filename || "fax.pdf"),
+    pdf_base64: bytesToBase64(pdfBytes),
+  };
+}
+
+export function buildComwelPayload(fields, attachments) {
+  const files = (attachments || []).slice(0, MAX_COMWEL_ATTACHMENTS).map((att, idx) => ({
+    filename: String(att.filename || `attach-${idx + 1}`),
+    content_type: String(att.contentType || att.content_type || "application/octet-stream"),
+    content_base64: bytesToBase64(att.bytes),
+  }));
+  return {
+    mps_doc_id: String(fields.mps_doc_id || ""),
+    kind: "공단메일",
+    branch: String(fields.branch || ""),
+    received_at: String(fields.received_at || ""),
+    mail_from: String(fields.mail_from || ""),
+    mail_subject: String(fields.mail_subject || ""),
+    mail_body: String(fields.mail_body || ""),
+    attachments: files,
   };
 }
 
@@ -129,17 +156,23 @@ export async function signRawBody(secret, timestamp, rawBody) {
   return `t=${timestamp},v1=${hex}`;
 }
 
-export async function buildSignedRequest({ secret, fields, pdfBytes, filename, timestamp, boundary }) {
+export async function buildSignedJsonRequest({ secret, payload, timestamp }) {
   const ts = timestamp == null ? Math.floor(Date.now() / 1000) : timestamp;
-  const mp = buildFaxMultipart(fields, pdfBytes, filename, boundary);
-  const signature = await signRawBody(secret, ts, mp.body);
-  return { ...mp, timestamp: ts, signature };
+  const body = encodeJsonBody(payload);
+  const signature = await signRawBody(secret, ts, body);
+  return {
+    contentType: "application/json",
+    body,
+    timestamp: ts,
+    signature,
+    payload,
+  };
 }
 
 /** 나중에 기존 문서 일괄 전송을 붙일 때 쓰는 입구. 기본 경로에서는 호출하지 않는다. */
 export function planHistoricalBatch(faxes, { force = false } = {}) {
   if (!force) return [];
-  return (faxes || []).filter((f) => f && f.id && isPdfFax(f)).map((f) => f.id);
+  return (faxes || []).filter((f) => f && f.id && (isPdfFax(f) || isComwelFax(f))).map((f) => f.id);
 }
 
 export async function processForwardJob(job, deps) {
@@ -176,29 +209,51 @@ export async function processForwardJob(job, deps) {
     return { action: "retry", reason: "missing_config", log: safeLog("retry", { fax_id: job.fax_id, reason: "missing_config", attempts }) };
   }
 
-  let pdfBytes;
-  try {
-    pdfBytes = await deps.getPdf(fax);
-  } catch (_) {
-    const attempts = (job.attempts || 0) + 1;
-    await deps.markRetry(job.fax_id, attempts, nextRetryAt(attempts, nowMs), "pdf_read_failed");
-    return { action: "retry", reason: "pdf_read_failed", log: safeLog("retry", { fax_id: job.fax_id, reason: "pdf_read_failed", attempts }) };
+  const branchName = branchForErp(await deps.getBranchName(fax.client_id));
+  let signed;
+  if (isComwelFax(fax)) {
+    let attachments = [];
+    try {
+      attachments = deps.getAttachments ? await deps.getAttachments(fax) : [];
+    } catch (_) {
+      const attempts = (job.attempts || 0) + 1;
+      await deps.markRetry(job.fax_id, attempts, nextRetryAt(attempts, nowMs), "attach_read_failed");
+      return { action: "retry", reason: "attach_read_failed", log: safeLog("retry", { fax_id: job.fax_id, reason: "attach_read_failed", attempts }) };
+    }
+    signed = await buildSignedJsonRequest({
+      secret,
+      timestamp: Math.floor(nowMs / 1000),
+      payload: buildComwelPayload({
+        mps_doc_id: String(fax.id),
+        branch: branchName,
+        received_at: fax.received_at || "",
+        mail_from: fax.mail_from || fax.from_number || "",
+        mail_subject: fax.mail_subject || fax.title || "",
+        mail_body: fax.mail_body || "",
+      }, attachments),
+    });
+  } else {
+    let pdfBytes;
+    try {
+      pdfBytes = await deps.getPdf(fax);
+    } catch (_) {
+      const attempts = (job.attempts || 0) + 1;
+      await deps.markRetry(job.fax_id, attempts, nextRetryAt(attempts, nowMs), "pdf_read_failed");
+      return { action: "retry", reason: "pdf_read_failed", log: safeLog("retry", { fax_id: job.fax_id, reason: "pdf_read_failed", attempts }) };
+    }
+    signed = await buildSignedJsonRequest({
+      secret,
+      timestamp: Math.floor(nowMs / 1000),
+      payload: buildFaxPayload({
+        mps_doc_id: String(fax.id),
+        kind: classifyKind(fax),
+        branch: branchName,
+        fax_from: fax.from_number || "",
+        received_at: fax.received_at || "",
+        filename: fax.file_name || "fax.pdf",
+      }, pdfBytes),
+    });
   }
-
-  const branchName = await deps.getBranchName(fax.client_id);
-  const signed = await buildSignedRequest({
-    secret,
-    timestamp: Math.floor(nowMs / 1000),
-    filename: fax.file_name || "fax.pdf",
-    pdfBytes,
-    fields: {
-      mps_document_id: String(fax.id),
-      branch: branchName || "",
-      from_number: fax.from_number || "",
-      received_at: fax.received_at || "",
-      kind: classifyKind(fax),
-    },
-  });
 
   let http = 0;
   try {

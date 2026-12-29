@@ -12,37 +12,53 @@ https://www.justicecompany.co.kr/ 에서 동작하는 한 페이지 앱입니다
 
 ### 보내는 형식
 
+공정ERP [PR #317](https://github.com/sanjaeprogram2/erp/pull/317) 수신 형식과 같습니다.
+
 `POST <ERP_INTAKE_URL>`  
 기본값: `https://gjsupport.xyz/api/intake/v1/fax`  
-`Content-Type: multipart/form-data`  
+`Content-Type: application/json`  
 헤더: `X-MPS-Signature: t=<unix초>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`
 
-필드 이름:
+팩스·스캔 JSON:
 
 | 필드 | 내용 |
 |---|---|
-| `file` | PDF 파일 |
+| `mps_doc_id` | MPS 문서 id |
+| `kind` | `fax` 또는 `scan` |
 | `branch` | 지사 이름 |
-| `from_number` | 보낸 팩스번호 |
+| `fax_from` | 보낸 팩스번호 |
 | `received_at` | 수신 시각 |
-| `mps_document_id` | MPS 문서 id |
-| `kind` | `fax` / `scan` / `email` |
+| `filename` | PDF 파일 이름 |
+| `pdf_base64` | PDF base64 |
 
-같은 `mps_document_id`는 다시 보내지 않습니다. 실패하면 대기열에서 재시도합니다. 로그에는 문서 id와 상태만 남기고 팩스번호·PDF 내용은 남기지 않습니다.
+공단메일 JSON:
+
+| 필드 | 내용 |
+|---|---|
+| `mps_doc_id` | MPS 문서 id |
+| `kind` | `공단메일` |
+| `branch` | 지사 이름 |
+| `received_at` | 수신 시각 |
+| `mail_from` | 보낸사람 |
+| `mail_subject` | 메일 제목 |
+| `mail_body` | 메일 본문 텍스트 |
+| `attachments` | 배열. 각 항목은 `filename`, `content_type`, `content_base64` |
+
+같은 `mps_doc_id`는 다시 보내지 않습니다. 실패하면 대기열에서 재시도합니다. 로그에는 문서 id와 상태만 남기고 팩스번호·메일 본문·PDF 내용은 남기지 않습니다.
 
 ### 환경변수 (Supabase Edge Function)
 
 - `ERP_INTAKE_URL` — ERP 수신 주소. 호스트만 넣으면 `/api/intake/v1/fax`를 붙입니다.
-- `ERP_INTAKE_SECRET` — HMAC 비밀값. ERP와 같아야 합니다.
+- `ERP_INTAKE_SECRET` — HMAC 비밀값. ERP `FAX_INTAKE_SECRET`과 같아야 합니다.
 - `ERP_FORWARD_CRON_SECRET` — 선택. 스케줄 호출용.
 - `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY` — 함수 기본값.
 
 ### 배포 순서
 
 1. 공정ERP에 수신 창구(`/api/intake/v1/fax`)와 `ERP_INTAKE_SECRET`을 먼저 반영합니다.
-2. MPS Supabase에 `supabase/migrations/20261230_erp_forward.sql`을 적용합니다.
-3. Edge Function `forward-fax-erp`를 배포하고 위 환경변수를 넣습니다.
-4. 1분마다 함수를 호출하도록 스케줄을 겁니다. 화면의 「지금 확인」 뒤에도 한 번 호출합니다.
+2. MPS Supabase에 `supabase/migrations/20261230_erp_forward.sql`과 `supabase/migrations/20261230_comwel_mail.sql`을 적용합니다.
+3. Edge Function `forward-fax-erp`와 `capture-comwel-mail`을 배포하고 위 환경변수를 넣습니다. 기존 `fetch-fax-mail`은 그대로 둡니다.
+4. 1분마다 `capture-comwel-mail` → `fetch-fax-mail` → `forward-fax-erp` 순으로 호출합니다. 화면의 「지금 확인」도 같은 순서입니다.
 5. MPS 화면 거래처에서 해당 지사의 **공정ERP 전송**을 켭니다.
 
 기존 수신함, 보관함, 메일 발송, 팩스 메일(POP3) 설정은 그대로입니다.
@@ -75,6 +91,22 @@ https://www.justicecompany.co.kr/ 에서 동작하는 한 페이지 앱입니다
 7. 시험으로 한 장 스캔해 MPS 팩스 화면 받은 문서에 PDF가 쌓이는지 확인합니다.
 
 「보낸사람만 읽기」가 비어 있으면 안 읽은 메일을 모두 가져옵니다. 스캔 메일도 같은 메일함으로 오면 됩니다.
+
+## 근로복지공단 메일
+
+지사 팩스 메일함에 들어온 메일 가운데 보낸사람 주소 끝이 `comwel.or.kr`이면 수신함에 **공단메일**로 표시합니다. 제목, 본문, HWP·HWPX·DOCX 등 첨부를 모두 저장합니다. 팩스 처리는 그대로입니다.
+
+직원 개인 메일함으로 오는 공단 메일은 하이웍스 자동전달로 그 지사 팩스 메일함에 사본을 보냅니다.
+
+1. 하이웍스에 직원 개인 메일로 로그인합니다.
+2. **메일 → 환경설정 → 자동 전달** 또는 **메일 전달**을 엽니다.
+3. 전달 받을 주소에 그 지사 팩스 메일 주소를 넣습니다.  
+   예: 시흥 `siheung@justicelabor.co.kr`
+4. **원본을 받은편지함에 남김**을 켭니다. 개인 메일함의 원본은 그대로 두고 사본만 지사 메일함으로 갑니다.
+5. 조건이 있으면 보낸사람 도메인을 `comwel.or.kr`로 합니다.
+6. 저장한 뒤 공단 메일 한 통을 받아, 개인 메일함과 MPS 수신함의 공단메일에 같이 보이는지 확인합니다.
+
+자동전달은 메일함 사본만 만듭니다. MPS의 POP3 수신 방식은 바꾸지 않습니다.
 
 ## 시험
 

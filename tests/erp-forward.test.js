@@ -2,8 +2,11 @@ import { createHmac } from "node:crypto";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildFaxMultipart,
-  buildSignedRequest,
+  branchForErp,
+  buildComwelPayload,
+  buildFaxPayload,
+  buildSignedJsonRequest,
+  bytesToBase64,
   classifyKind,
   planHistoricalBatch,
   processForwardJob,
@@ -31,31 +34,33 @@ describe("서명 생성", () => {
     assert.equal(header, `t=${t},v1=${expected}`);
   });
 
-  it("multipart 원문 전체를 서명 대상으로 쓴다", async () => {
-    const signed = await buildSignedRequest({
+  it("JSON 원문 바이트를 서명 대상으로 쓴다", async () => {
+    const payload = buildFaxPayload({
+      mps_doc_id: "fax-1",
+      kind: "fax",
+      branch: "시흥지사",
+      fax_from: "0212345678",
+      received_at: "2026-12-30T01:00:00Z",
+      filename: "fax.pdf",
+    }, PDF);
+    const signed = await buildSignedJsonRequest({
       secret: SECRET,
       timestamp: 1700000001,
-      boundary: "bound123",
-      filename: "scan.pdf",
-      pdfBytes: PDF,
-      fields: {
-        mps_document_id: "fax-1",
-        branch: "시흥지사",
-        from_number: "0212345678",
-        received_at: "2026-12-30T01:00:00.000Z",
-        kind: "fax",
-      },
+      payload,
     });
     const expected = hexHmac(SECRET, 1700000001, signed.body);
     assert.equal(signed.signature, `t=1700000001,v1=${expected}`);
-    const text = new TextDecoder().decode(signed.body);
-    assert.match(text, /name="mps_document_id"/);
-    assert.match(text, /name="branch"/);
-    assert.match(text, /name="from_number"/);
-    assert.match(text, /name="received_at"/);
-    assert.match(text, /name="kind"/);
-    assert.match(text, /name="file"/);
-    assert.equal(signed.contentType, "multipart/form-data; boundary=bound123");
+    assert.equal(signed.contentType, "application/json");
+    const body = JSON.parse(new TextDecoder().decode(signed.body));
+    assert.equal(body.mps_doc_id, "fax-1");
+    assert.equal(body.kind, "fax");
+    assert.equal(body.branch, "시흥지사");
+    assert.equal(body.fax_from, "0212345678");
+    assert.equal(body.received_at, "2026-12-30T01:00:00Z");
+    assert.equal(body.filename, "fax.pdf");
+    assert.equal(body.pdf_base64, bytesToBase64(PDF));
+    assert.equal(body.mps_document_id, undefined);
+    assert.equal(body.from_number, undefined);
   });
 
   it("기본 수신 경로를 붙인다", () => {
@@ -134,6 +139,7 @@ describe("중복 방지", () => {
 describe("재시도", () => {
   it("전송 실패 시 재시도 상태로 남긴다", async () => {
     const retries = [];
+    let postedBody = null;
     const result = await processForwardJob(
       { fax_id: "fax-3", client_id: "c1", status: "pending", attempts: 0, next_retry_at: "2026-12-30T00:00:00Z" },
       {
@@ -152,7 +158,10 @@ describe("재시도", () => {
         }),
         getPdf: async () => PDF,
         getBranchName: async () => "수원지사",
-        postErp: async () => ({ ok: false, status: 503 }),
+        postErp: async (_url, signed) => {
+          postedBody = JSON.parse(new TextDecoder().decode(signed.body));
+          return { ok: false, status: 503 };
+        },
         markSent: async () => {},
         markRetry: async (id, attempts, next, err, status) => {
           retries.push({ id, attempts, next, err, status });
@@ -161,6 +170,9 @@ describe("재시도", () => {
       },
     );
     assert.equal(result.action, "retry");
+    assert.equal(postedBody.mps_doc_id, "fax-3");
+    assert.equal(postedBody.fax_from, "02999");
+    assert.equal(postedBody.kind, "fax");
     assert.equal(retries.length, 1);
     assert.equal(retries[0].attempts, 1);
     assert.equal(retries[0].status, "pending");
@@ -236,9 +248,19 @@ describe("꺼짐 상태", () => {
 });
 
 describe("보조", () => {
-  it("스캔 표시가 있으면 종류를 scan으로 둔다", () => {
+  it("스캔과 공단메일 종류를 ERP 값으로 맞춘다", () => {
     assert.equal(classifyKind({ kind: "email", title: "스캔 서류" }), "scan");
     assert.equal(classifyKind({ kind: "fax" }), "fax");
+    assert.equal(classifyKind({ kind: "comwel" }), "공단메일");
+    assert.equal(branchForErp("공정노무법인 시흥지사"), "시흥지사");
+  });
+
+  it("공단메일은 PDF가 없어도 보낼 수 있다", () => {
+    const gate = shouldEnqueue(
+      { id: "c1", client_id: "b1", kind: "comwel", received_at: "2026-12-30T01:00:00Z", title: "안내" },
+      { enabled: true, enabled_at: "2026-12-30T00:00:00Z" },
+    );
+    assert.equal(gate.ok, true);
   });
 
   it("일괄 전송은 force 없이는 비어 있다", () => {
@@ -247,26 +269,39 @@ describe("보조", () => {
     assert.deepEqual(planHistoricalBatch([{ id: "a", file_name: "a.pdf" }], { force: true }), ["a"]);
   });
 
-  it("multipart 필드 순서가 고정이다", () => {
-    const mp = buildFaxMultipart(
-      {
-        mps_document_id: "id1",
-        branch: "하남지사",
-        from_number: "",
-        received_at: "t",
-        kind: "fax",
-      },
-      PDF,
-      "a.pdf",
-      "b",
-    );
-    const text = new TextDecoder().decode(mp.body);
-    const i1 = text.indexOf("mps_document_id");
-    const i2 = text.indexOf('name="branch"');
-    const i3 = text.indexOf("from_number");
-    const i4 = text.indexOf("received_at");
-    const i5 = text.indexOf('name="kind"');
-    const i6 = text.indexOf('name="file"');
-    assert.ok(i1 < i2 && i2 < i3 && i3 < i4 && i4 < i5 && i5 < i6);
+  it("공단메일 JSON에 ERP PR #317 필드를 넣는다", async () => {
+    const hwp = new TextEncoder().encode("HWP");
+    const pdf = new TextEncoder().encode("%PDF");
+    const payload = buildComwelPayload({
+      mps_doc_id: "mail-1",
+      branch: "시흥",
+      received_at: "2026-12-30T02:00:00Z",
+      mail_from: "notice@comwel.or.kr",
+      mail_subject: "요양 관련 안내",
+      mail_body: "메일 본문 텍스트",
+    }, [
+      { filename: "opinion.pdf", contentType: "application/pdf", bytes: pdf },
+      { filename: "note.hwpx", contentType: "application/hwp+zip", bytes: hwp },
+    ]);
+    const signed = await buildSignedJsonRequest({
+      secret: SECRET,
+      timestamp: 1700000002,
+      payload,
+    });
+    const expected = hexHmac(SECRET, 1700000002, signed.body);
+    assert.equal(signed.signature, `t=1700000002,v1=${expected}`);
+    const body = JSON.parse(new TextDecoder().decode(signed.body));
+    assert.equal(body.kind, "공단메일");
+    assert.equal(body.mail_from, "notice@comwel.or.kr");
+    assert.equal(body.mail_subject, "요양 관련 안내");
+    assert.equal(body.mail_body, "메일 본문 텍스트");
+    assert.equal(body.attachments.length, 2);
+    assert.equal(body.attachments[0].filename, "opinion.pdf");
+    assert.equal(body.attachments[0].content_type, "application/pdf");
+    assert.equal(body.attachments[0].content_base64, bytesToBase64(pdf));
+    assert.equal(body.attachments[1].filename, "note.hwpx");
+    assert.equal(body.subject, undefined);
+    assert.equal(body.body_text, undefined);
+    assert.equal(body.from_email, undefined);
   });
 });

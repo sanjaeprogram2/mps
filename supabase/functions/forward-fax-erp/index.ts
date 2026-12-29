@@ -75,8 +75,26 @@ Deno.serve(async (req) => {
         return data?.status === "sent";
       },
       getFax: async (faxId: string) => {
-        const { data } = await sb.from("faxes").select("id,client_id,kind,from_number,title,keyword,file_name,file_path,received_at").eq("id", faxId).maybeSingle();
-        return data;
+        const full = await sb.from("faxes").select("id,client_id,kind,from_number,title,keyword,file_name,file_path,received_at,mail_from,mail_subject,mail_body").eq("id", faxId).maybeSingle();
+        if (!full.error) return full.data;
+        const basic = await sb.from("faxes").select("id,client_id,kind,from_number,title,keyword,file_name,file_path,received_at").eq("id", faxId).maybeSingle();
+        return basic.data;
+      },
+      getAttachments: async (fax: { id: string; file_path?: string; file_name?: string }) => {
+        const listed = await sb.from("fax_attachments").select("file_name,file_path,content_type").eq("fax_id", fax.id);
+        const rows = listed.error ? [] : listed.data;
+        const list = rows && rows.length ? rows : (fax.file_path ? [{ file_name: fax.file_name || "attach.bin", file_path: fax.file_path, content_type: "application/octet-stream" }] : []);
+        const out = [];
+        for (const row of list) {
+          const { data, error: dlErr } = await sb.storage.from("faxes").download(row.file_path);
+          if (dlErr || !data) throw new Error("download");
+          out.push({
+            filename: row.file_name,
+            contentType: row.content_type || "application/octet-stream",
+            bytes: new Uint8Array(await data.arrayBuffer()),
+          });
+        }
+        return out;
       },
       getPdf: async (fax: { file_path?: string }) => {
         if (!fax?.file_path) throw new Error("no_file");
