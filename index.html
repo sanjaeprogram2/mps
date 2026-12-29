@@ -381,7 +381,7 @@ const TC={K:{n:'검정',c:'#2B2F36'},C:{n:'시안',c:'#0098D4'},M:{n:'마젠타'
 const LOW=20,OUT=5;
 
 let me=null;
-const S={clients:[],devices:[],bills:[],tickets:[],faxes:[],orders:[],requests:[],cats:[],agents:[],profiles:[],docs:[],mails:[]};
+const S={clients:[],devices:[],bills:[],tickets:[],faxes:[],orders:[],requests:[],cats:[],agents:[],profiles:[],docs:[],mails:[],erpForward:[]};
 const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxQ:'',faxSel:new Set(),tsel:new Set()};
 
 const isAdmin=()=>me&&me.role==='admin';
@@ -460,9 +460,16 @@ async function load(){
   if(isAdmin()){jobs.agents=sb.from('agents').select('*').order('created_at');jobs.profiles=sb.from('profiles').select('*').order('created_at');jobs.mails=sb.rpc('mail_accounts_list')}
   const keys=Object.keys(jobs);const res=await Promise.all(keys.map(k=>jobs[k]));
   let failed=0;res.forEach((r,i)=>{if(r.error){failed++;console.error(keys[i],r.error)}else S[keys[i]]=r.data||[]});
+  if(isAdmin()){
+    try{
+      const er=await sb.rpc('erp_forward_settings_list');
+      S.erpForward=er.error?[]:(er.data||[]);
+    }catch(_){S.erpForward=[]}
+  }else S.erpForward=[];
   $('#banner').innerHTML=failed?'<div class="banner">일부 데이터를 불러오지 못했어요. 새로고침해 보세요.</div>':'';
   render();
 }
+const erpOn=id=>!!(S.erpForward||[]).find(x=>x.client_id===id&&x.enabled);
 function errMsg(e){
   const m=(e&&(e.message||e.error_description))||'';
   if(/Invalid login/i.test(m))return '이메일 또는 비밀번호가 맞지 않아요.';
@@ -635,8 +642,8 @@ function vClients(){
   <div class="list">${S.clients.length?S.clients.map(c=>{const n=S.devices.filter(d=>d.client_id===c.id).length;const b=clientBill(c.id,thisMonth);const ag=S.agents.filter(a=>a.client_id===c.id&&a.active);const users=S.profiles.filter(p=>p.client_id===c.id).length;
   return `<div class="item"><div class="main"><div class="t">${esc(c.name)}</div><div class="m">${esc(c.contact||'')} ${esc(c.phone||'')}${c.fax_no?' · 팩스 '+esc(c.fax_no):''} · 장비 ${n}대 · 이번 달 ${won(b.total)}</div><div class="m">${(()=>{const ma=S.mails.filter(m=>m.client_id===c.id);if(!ma.length)return '<span style="color:var(--magenta)">팩스 메일 계정 없음</span>';
   const bad=ma.filter(m=>m.last_result&&m.last_result.startsWith('실패')).length;
-  return `팩스 메일 ${ma.length}개${bad?' <span style="color:var(--magenta)">('+bad+'개 오류)</span>':''}`})()} · 서류 ${S.docs.filter(x=>x.client_id===c.id).length}건 · 고객 계정 ${users}개 · 수집 프로그램 ${ag.length?ag.map(a=>a.last_seen_at?'최근 보고 '+dt(a.last_seen_at):'보고 없음').join(', '):'없음'}</div></div>
-  <div class="acts"><button class="btn sm" data-act="invoice" data-id="${c.id}">청구서</button><button class="btn sm" data-act="mails" data-id="${c.id}">팩스 메일</button><button class="btn sm" data-act="docs" data-id="${c.id}">서류</button><button class="btn sm" data-act="agents" data-id="${c.id}">수집 토큰</button><button class="btn sm" data-act="edit-client" data-id="${c.id}">수정</button></div></div>`}).join(''):'<div class="empty">첫 거래처를 추가해 보세요.</div>'}</div></div>`;
+  return `팩스 메일 ${ma.length}개${bad?' <span style="color:var(--magenta)">('+bad+'개 오류)</span>':''}`})()} · 서류 ${S.docs.filter(x=>x.client_id===c.id).length}건 · 고객 계정 ${users}개 · 수집 프로그램 ${ag.length?ag.map(a=>a.last_seen_at?'최근 보고 '+dt(a.last_seen_at):'보고 없음').join(', '):'없음'} · 공정ERP 전송 ${erpOn(c.id)?'켜짐':'꺼짐'}</div></div>
+  <div class="acts"><button class="btn sm" data-act="invoice" data-id="${c.id}">청구서</button><button class="btn sm" data-act="mails" data-id="${c.id}">팩스 메일</button><button class="btn sm" data-act="erp-fwd" data-id="${c.id}">공정ERP 전송</button><button class="btn sm" data-act="docs" data-id="${c.id}">서류</button><button class="btn sm" data-act="agents" data-id="${c.id}">수집 토큰</button><button class="btn sm" data-act="edit-client" data-id="${c.id}">수정</button></div></div>`}).join(''):'<div class="empty">첫 거래처를 추가해 보세요.</div>'}</div></div>`;
 }
 function tonerBlock(d,portal){
   const u=lastUsage(d.id);const lk=lowKeys(d);const has=tonerKeys(d).some(k=>tLevel(d,k)!=null);
@@ -806,9 +813,20 @@ function faxBox(list,admin,opt){
 }
 function vFax(){
   const un=S.faxes.filter(f=>!f.client_id&&(f.folder||'inbox')!=='trash').length;
+  const on=(S.erpForward||[]).filter(x=>x.enabled).length;
   return `<h1>팩스</h1><p class="sub">메일로 들어온 팩스가 자동으로 쌓여요. 문서명과 검색어를 적어 두면 나중에 찾기 쉬워요.</p>
   ${un?`<div class="note" style="margin:0 0 12px">거래처가 정해지지 않은 팩스 ${un}건이 있어요. 표의 [거래처 지정]에서 골라 주면 그 회사 화면에 바로 보여요.</div>`:''}
+  <div class="note" style="margin:0 0 12px">공정ERP 자동 전송은 거래처에서 지사별로 켭니다. 기본은 꺼짐이며, 켠 뒤에 들어온 문서만 보냅니다. 지금 켜진 지사 ${on}곳.</div>
   <div class="sec">${faxBox(S.faxes,true)}</div>`;
+}
+function erpFwdView(cid){
+  const on=erpOn(cid);
+  openView(`${cname(cid)} 공정ERP 전송`,`<p class="sub" style="margin-bottom:12px">이 지사에서 새로 받은 팩스·스캔 PDF를 공정ERP로 보냅니다. 기본값은 꺼짐입니다. 켜기 전에 들어온 문서는 보내지 않습니다.</p>
+  <div class="sec"><div class="m">현재 상태: <b>${on?'켜짐':'꺼짐'}</b></div>
+  <div class="row-end" style="margin-top:12px">
+    ${on?`<button class="btn danger" data-act="erp-fwd-set" data-id="${cid}" data-v="0">전송 끄기</button>`
+      :`<button class="btn primary" data-act="erp-fwd-set" data-id="${cid}" data-v="1">전송 켜기</button>`}
+  </div></div>`);
 }
 function vPlatform(){
   return `<h1>서비스 확장</h1><p class="sub">같은 거래처 정보로 인쇄·인테리어·가구·이사 문의를 한곳에서 받아요.</p>
@@ -1308,6 +1326,15 @@ document.addEventListener('click',async e=>{
     case'del-device':ask('이 장비와 검침 기록을 삭제할까요?','삭제',async()=>{await q(sb.from('devices').delete().eq('id',id));toast('삭제했어요');await load()});break;
     case'read':readForm(id);break;
     case'invoice':invoice(id);break;
+    case'erp-fwd':erpFwdView(id);break;
+    case'erp-fwd-set':{
+      const on=v==='1';
+      ask(on?'이 지사의 새 팩스·스캔을 공정ERP로 보낼까요? 켠 뒤에 들어온 문서만 보냅니다.':'이 지사의 공정ERP 전송을 끌까요?','확인',async()=>{
+        await q(sb.rpc('erp_forward_set',{p_client_id:id,p_enabled:on}));
+        toast(on?'공정ERP 전송을 켰어요':'공정ERP 전송을 껐어요');
+        await load();erpFwdView(id);
+      });
+      break}
     case'remote':remote(id);break;
     case'add-ticket':closeSheet();ticketForm(id,false);break;
     case'tk':await q(sb.from('tickets').update({status:v,updated_at:new Date().toISOString()}).eq('id',id));toast(v==='완료'?'완료 처리했어요':'접수 확인했어요');await load();break;
@@ -1329,6 +1356,7 @@ document.addEventListener('click',async e=>{
       let ok=false,msg='',lines=[],saved=0;
       try{
         const r=await sb.functions.invoke('fetch-fax-mail');
+        try{await sb.functions.invoke('forward-fax-erp',{headers:{'x-background':'1'}})}catch(_){}
         if(r.error){
           msg=errMsg(r.error);
           try{
@@ -1381,6 +1409,7 @@ document.addEventListener('click',async e=>{
       try{
         // 메일함을 지금 확인하도록 요청 (결과는 기다리지 않음)
         try{await sb.functions.invoke('fetch-fax-mail',{headers:{'x-background':'1'}})}catch(_){}
+        try{await sb.functions.invoke('forward-fax-erp',{headers:{'x-background':'1'}})}catch(_){}
         await new Promise(r=>setTimeout(r,4000));
         await load();
         toast('최신 내용으로 새로고침했어요');

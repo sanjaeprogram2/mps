@@ -1,0 +1,8 @@
+{
+  "name": "mps-fax-erp-forward",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/erp-forward.test.js"
+  }
+}
