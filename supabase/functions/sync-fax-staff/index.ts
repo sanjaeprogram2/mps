@@ -66,7 +66,7 @@ Deno.serve(async (req) => {
         const { data, error } = await sb.from("fax_staff_sync")
           .update({ running_since: nowIso })
           .eq("id", "default")
-          .or(`running_since.is.null,running_since.lt.${staleIso}`)
+          .or(`running_since.is.null,running_since.lt."${staleIso}"`)
           .select("id");
         if (error) return { error };
         if (data && data.length) return { acquired: true };
