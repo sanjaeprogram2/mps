@@ -148,6 +148,8 @@ ERP 매칭 결과를 5분마다 읽어, 배포 이후 들어온 팩스 가운데
 
 환경변수는 기존과 같습니다. `ERP_INTAKE_URL`, `ERP_INTAKE_SECRET`, `ERP_FORWARD_CRON_SECRET`.
 
+문서명이 비어 있는 새 팩스는 같은 주기 작업이 채웁니다. 자격이력·일용근로·특진요구서는 ERP `title_suggestion`을 그대로 쓰고, 그 밖의 종류는 직원이 직접 적은 문서명에서 배운 표기를 씁니다. 직원이 적은 문서명은 덮어쓰지 않습니다. `supabase/migrations/20261230_fax_title_learn.sql`도 함께 적용합니다.
+
 먼저 `supabase/migrations/20261230_fax_staff_keyword.sql`을 적용한 뒤 함수를 배포합니다. 스케줄 예:
 
 ```sql
