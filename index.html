@@ -312,6 +312,7 @@ button.tn-cell:hover{border-color:#9DBAD6}
 .pill.fax{background:var(--key);color:#fff}
 .pill.mail{background:var(--chip);color:#2B4A76;border:1px solid #C3D3E6}
 .pill.comwel{background:#1F6B4A;color:#fff}
+.pill.scan{background:#3D4F8A;color:#fff}
 /* 실시간 표시 */
 .btn.danger-solid{background:var(--magenta);border-color:var(--magenta);color:#fff}
 .live{display:inline-flex;align-items:center;gap:7px;background:#E4F5EE;border:1px solid #A9DCC8;border-radius:999px;padding:6px 14px;font-size:14px;font-weight:700;color:#0F6B4B;white-space:nowrap}
@@ -341,7 +342,7 @@ button.tn-cell:hover{border-color:#9DBAD6}
       <button data-mode="portal" aria-pressed="false">고객사 화면</button>
     </div>
     <span class="who" id="who" style="margin-left:auto"></span>
-    <button class="btn sm ghost" data-act="logout">로그아웃</button><span class="ver">v48</span>
+    <button class="btn sm ghost" data-act="logout">로그아웃</button><span class="ver">v49</span>
   </div>
   <nav class="tabs" id="tabs"></nav>
 </header>
@@ -358,6 +359,7 @@ button.tn-cell:hover{border-color:#9DBAD6}
 <div class="toast" id="toast"></div>
 <datalist id="models"><option value="삼성 SL-X6250LX"></option></datalist>
 
+<script src="fax-list.js"></script>
 <script>
 /* ================= 설정 ================= */
 const SB_URL = 'https://rixdncndqihpmausfwwq.supabase.co';
@@ -383,7 +385,7 @@ const LOW=20,OUT=5;
 
 let me=null;
 const S={clients:[],devices:[],bills:[],tickets:[],faxes:[],orders:[],requests:[],cats:[],agents:[],profiles:[],docs:[],mails:[],erpForward:[]};
-const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxKind:'',faxQ:'',faxSel:new Set(),tsel:new Set()};
+const ui={mode:'admin',tab:'home',month:thisMonth,portalClient:null,portalAll:false,devFilter:'',authMode:'login',deviceView:null,faxFolder:'inbox',faxKind:'',faxQ:'',faxFrom:'',faxTo:'',faxPage:0,faxSel:new Set(),tsel:new Set()};
 
 const isAdmin=()=>me&&me.role==='admin';
 const isClientAdmin=()=>me&&me.role==='client'&&me.client_role==='admin';
@@ -428,47 +430,184 @@ async function faxBody(id){
 }
 // 팩스는 쌓인 것을 전부 가져온다. 서버가 한 번에 주는 줄 수가 정해져 있어 나눠 받아 잇는다.
 // PDF 본문(file_data)은 빼고 목록에 쓰는 칸만 받는다. 안 그러면 한 번에 수십 MB가 된다.
-const FAX_COLS='id,client_id,device_id,kind,from_number,pages,title,keyword,file_name,file_path,size_bytes,source,folder,is_read,received_at';
-const FAX_COLS_MAIL=FAX_COLS+',mail_from,mail_subject';
-async function allFaxes(){
-  const STEP=1000, CAP=50000;
-  let out=[], from=0, cols=FAX_COLS_MAIL;
-  for(;;){
-    let {data,error}=await sb.from('faxes').select(cols)
-      .order('received_at',{ascending:false}).range(from,from+STEP-1);
-    if(error&&cols===FAX_COLS_MAIL){cols=FAX_COLS;from=0;out=[];continue}
-    if(error)return {data:null,error};
-    out=out.concat(data||[]);
-    if(!data||data.length<STEP||out.length>=CAP)break;
-    from+=STEP;
-  }
-  return {data:out,error:null};
-}
+const FAX_COLS=FaxList.FAX_COLS;
+const FAX_COLS_MAIL=FaxList.FAX_COLS_MAIL;
+const BILL_COLS=FaxList.BILL_COLS;
+S.faxCounts={inbox:0,archive:0,trash:0,fwd_in:0,fwd_out:0};
+S.faxMatch=0;
+S.faxUnread=0;
+S.faxUnreadBy={};
+S.faxUnassigned=0;
+let faxCols=FAX_COLS_MAIL;
 
-async function load(){
-  const jobs={
-    clients:sb.from('clients').select('*').order('name'),
-    devices:sb.from('devices').select('*').order('created_at'),
-    bills:sb.from('monthly_bills').select('*'),
-    tickets:sb.from('tickets').select('*').order('created_at',{ascending:false}).limit(300),
-    // PDF 본문(file_data)은 목록에서 빼고, 열 때만 따로 가져온다. 안 그러면 한 번에 수십 MB를 받는다.
-    faxes:allFaxes(),
-    orders:sb.from('toner_orders').select('*').order('created_at',{ascending:false}).limit(300),
-    requests:sb.from('service_requests').select('*').order('created_at',{ascending:false}).limit(300),
-    cats:sb.from('service_categories').select('*').order('sort'),
-    docs:sb.from('client_documents').select('*').order('created_at',{ascending:false}),
-    // 지사끼리 주고받은 전달 기록
-    forwards:sb.from('fax_forwards').select('*').order('created_at',{ascending:false}).limit(3000),
+function faxScope(){
+  if(ui.mode!=='portal')return {clientId:null};
+  if(isGrouped()&&ui.portalAll)return {clientId:null};
+  const cid=ui.portalClient||me.client_id;
+  return {clientId:cid||null};
+}
+function faxFilterOpt(extra){
+  const sc=faxScope();
+  return Object.assign({
+    clientId:sc.clientId,
+    folder:ui.faxFolder,
+    kind:ui.faxKind||'',
+    q:ui.faxQ||'',
+    from:ui.faxFrom||'',
+    to:ui.faxTo||'',
+  }, extra||{});
+}
+async function faxCount(opt){
+  let query=sb.from('faxes').select('id',{count:'exact',head:true});
+  query=FaxList.applyFaxFilters(query,opt);
+  const {count,error}=await query;
+  if(error)throw error;
+  return count||0;
+}
+async function faxPageRows(opt,page){
+  const range=FaxList.pageRange(page);
+  let query=sb.from('faxes').select(faxCols).order('received_at',{ascending:false}).range(range.from,range.to);
+  query=FaxList.applyFaxFilters(query,opt);
+  let {data,error}=await query;
+  if(error&&faxCols===FAX_COLS_MAIL){
+    faxCols=FAX_COLS;
+    query=sb.from('faxes').select(faxCols).order('received_at',{ascending:false}).range(range.from,range.to);
+    query=FaxList.applyFaxFilters(query,opt);
+    ({data,error}=await query);
+  }
+  if(error)throw error;
+  return data||[];
+}
+async function loadFaxIds(ids){
+  const out=[];
+  for(let i=0;i<ids.length;i+=50){
+    const chunk=ids.slice(i,i+50);
+    let {data,error}=await sb.from('faxes').select(faxCols).in('id',chunk);
+    if(error&&faxCols===FAX_COLS_MAIL){
+      faxCols=FAX_COLS;
+      ({data,error}=await sb.from('faxes').select(faxCols).in('id',chunk));
+    }
+    if(error)throw error;
+    out.push(...(data||[]));
+  }
+  return out;
+}
+function rememberFaxes(rows){
+  const map=new Map((S.faxes||[]).map(f=>[f.id,f]));
+  (rows||[]).forEach(f=>{if(f&&f.id){const prev=map.get(f.id)||{};map.set(f.id,Object.assign({},prev,f));delete map.get(f.id).file_data}});
+  S.faxes=[...map.values()];
+}
+async function loadFaxInbox(){
+  const sc=faxScope();
+  const folderOpt=folder=>({clientId:sc.clientId,folder});
+  const fwAll=S.forwards||[];
+  const scopeIds=sc.clientId?[sc.clientId]:(S.clients||[]).map(c=>c.id);
+  const inSc=id=>scopeIds.indexOf(id)>=0;
+  S.faxCounts={
+    inbox:await faxCount(folderOpt('inbox')),
+    archive:await faxCount(folderOpt('archive')),
+    trash:await faxCount(folderOpt('trash')),
+    fwd_in:fwAll.filter(w=>inSc(w.to_client)).length,
+    fwd_out:fwAll.filter(w=>inSc(w.from_client)).length,
   };
-  if(isAdmin()){jobs.agents=sb.from('agents').select('*').order('created_at');jobs.profiles=sb.from('profiles').select('*').order('created_at');jobs.mails=sb.rpc('mail_accounts_list')}
+  const unreadRows=await q(sb.from('faxes').select('id,client_id,folder').eq('is_read',false).or('folder.is.null,folder.neq.trash'));
+  const unread=(unreadRows||[]).filter(f=>(f.folder||'inbox')!=='trash'&&(!sc.clientId||f.client_id===sc.clientId));
+  S.faxUnread=unread.length;
+  S.faxUnreadBy={};
+  unread.forEach(f=>{if(f.client_id)S.faxUnreadBy[f.client_id]=(S.faxUnreadBy[f.client_id]||0)+1});
+  if(isAdmin()&&ui.mode==='admin'){
+    const {count}=await sb.from('faxes').select('id',{count:'exact',head:true}).is('client_id',null).neq('folder','trash');
+    S.faxUnassigned=count||0;
+  }
+  const isFw=ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out';
+  if(isFw){
+    const ws=ui.faxFolder==='fwd_in'?fwAll.filter(w=>inSc(w.to_client)):fwAll.filter(w=>inSc(w.from_client));
+    const ids=[];const seen={};
+    ws.forEach(w=>{if(!seen[w.fax_id]){seen[w.fax_id]=1;ids.push(w.fax_id)}});
+    let rows=await loadFaxIds(ids);
+    const by=new Map(rows.map(f=>[f.id,f]));
+    const qtxt=(ui.faxQ||'').trim();
+    rows=ids.map(id=>{
+      const f=by.get(id);if(!f)return null;
+      const w=ws.find(x=>x.fax_id===id);
+      const r=Object.assign({},f,{_fw:w});
+      return r;
+    }).filter(Boolean)
+      .filter(f=>!ui.faxKind||FaxList.faxKindKey(f)===ui.faxKind)
+      .filter(f=>!qtxt||[f.title,f.keyword,f.file_name,f.from_number,f.mail_from,f.mail_subject].some(v=>(v||'').includes(qtxt)))
+      .filter(f=>(!ui.faxFrom||String(f.received_at||'')>=FaxList.dayStart(ui.faxFrom))&&(!ui.faxTo||String(f.received_at||'')<=FaxList.dayEnd(ui.faxTo)))
+      .sort((a,b)=>String(b.received_at||'').localeCompare(String(a.received_at||'')));
+    S.faxMatch=rows.length;
+    const last=FaxList.lastPage(rows.length);
+    if(ui.faxPage>last)ui.faxPage=last;
+    const range=FaxList.pageRange(ui.faxPage);
+    S.faxRows=rows.slice(range.from,range.to+1);
+    rememberFaxes(S.faxRows);
+    return;
+  }
+  const opt=faxFilterOpt();
+  S.faxMatch=await faxCount(opt);
+  const last=FaxList.lastPage(S.faxMatch);
+  if(ui.faxPage>last)ui.faxPage=last;
+  S.faxRows=await faxPageRows(opt,ui.faxPage);
+  rememberFaxes(S.faxRows);
+}
+async function loadBills(){
+  let res=await sb.from('monthly_bills').select(BILL_COLS);
+  if(res.error)res=await sb.from('monthly_bills').select('*');
+  if(res.error)throw res.error;
+  S.bills=res.data||[];
+}
+function screenNeeds(){
+  if(ui.mode==='portal')return {devices:1,bills:1,tickets:1,requests:1,cats:1,docs:1,faxes:1,forwards:1,profiles:isClientAdmin()?1:0};
+  const tab=ui.tab;
+  return {
+    devices:tab==='home'||tab==='clients'||tab==='devices'||tab==='billing'||tab==='toner',
+    bills:tab==='home'||tab==='clients'||tab==='devices'||tab==='billing'||tab==='toner',
+    tickets:tab==='home'||tab==='support',
+    orders:tab==='home'||tab==='toner',
+    requests:tab==='home'||tab==='platform',
+    cats:tab==='platform'||tab==='home',
+    docs:tab==='clients',
+    agents:isAdmin()&&(tab==='home'||tab==='clients'),
+    profiles:isAdmin()&&(tab==='clients'||tab==='accounts'),
+    mails:isAdmin()&&tab==='clients',
+    faxes:tab==='fax'||tab==='home',
+    forwards:tab==='fax',
+    erp:isAdmin()&&(tab==='fax'||tab==='clients'),
+  };
+}
+async function load(){
+  const need=screenNeeds();
+  const jobs={clients:sb.from('clients').select('*').order('name')};
+  if(need.devices)jobs.devices=sb.from('devices').select('*').order('created_at');
+  if(need.tickets)jobs.tickets=sb.from('tickets').select('*').order('created_at',{ascending:false}).limit(300);
+  if(need.orders)jobs.orders=sb.from('toner_orders').select('*').order('created_at',{ascending:false}).limit(300);
+  if(need.requests)jobs.requests=sb.from('service_requests').select('*').order('created_at',{ascending:false}).limit(300);
+  if(need.cats)jobs.cats=sb.from('service_categories').select('*').order('sort');
+  if(need.docs)jobs.docs=sb.from('client_documents').select('*').order('created_at',{ascending:false});
+  if(need.forwards)jobs.forwards=sb.from('fax_forwards').select('*').order('created_at',{ascending:false}).limit(3000);
+  if(need.agents)jobs.agents=sb.from('agents').select('*').order('created_at');
+  if(need.profiles)jobs.profiles=sb.from('profiles').select('*').order('created_at');
+  if(need.mails)jobs.mails=sb.rpc('mail_accounts_list');
   const keys=Object.keys(jobs);const res=await Promise.all(keys.map(k=>jobs[k]));
   let failed=0;res.forEach((r,i)=>{if(r.error){failed++;console.error(keys[i],r.error)}else S[keys[i]]=r.data||[]});
-  if(isAdmin()){
+  try{if(need.bills)await loadBills()}catch(e){failed++;console.error('bills',e)}
+  try{
+    if(need.forwards&&!S.forwards)S.forwards=[];
+    if(need.faxes){
+      if(ui.mode==='admin'&&ui.tab==='home'){
+        const unreadRows=await q(sb.from('faxes').select('id,client_id,folder').eq('is_read',false).or('folder.is.null,folder.neq.trash'));
+        S.faxUnread=(unreadRows||[]).filter(f=>(f.folder||'inbox')!=='trash').length;
+      }else await loadFaxInbox();
+    }
+  }catch(e){failed++;console.error('faxes',e)}
+  if(need.erp){
     try{
       const er=await sb.rpc('erp_forward_settings_list');
       S.erpForward=er.error?[]:(er.data||[]);
     }catch(_){S.erpForward=[]}
-  }else S.erpForward=[];
+  }
   $('#banner').innerHTML=failed?'<div class="banner">일부 데이터를 불러오지 못했어요. 새로고침해 보세요.</div>':'';
   render();
 }
@@ -513,7 +652,7 @@ function showLogin(msg=''){
     </form>
     <div class="switch">${up?'이미 계정이 있나요? <button data-act="auth-login">로그인</button>':'처음 오셨나요? <button data-act="auth-signup">고객사 계정 만들기</button>'}</div>
     ${up?'<div class="note" style="margin-top:14px">가입하시면 담당자가 회사를 연결해 드립니다. 연결 전에는 화면이 비어 있을 수 있어요.</div>':''}
-    <div class="ver-f">v48</div>
+    <div class="ver-f">v49</div>
   </div></div></div>`;
   $('#authForm').onsubmit=async e=>{
     e.preventDefault();const f=e.target;f.classList.add('loading');
@@ -534,21 +673,57 @@ function showPending(){
   $('#top').hidden=false;$('#tabs').hidden=true;$('#modeSwitch').hidden=true;$('#who').textContent=me.email;
   $('#app').innerHTML=`<h1>가입이 완료됐어요</h1><div class="sec"><div class="empty">담당자가 회사 정보를 연결하면 사용량, 토너, 팩스를 볼 수 있어요. 연결이 끝나면 새로고침하세요.</div><button class="btn" onclick="location.reload()">새로고침</button></div>`;
 }
-let rtChannel=null,rtTimer=null;
+let rtChannel=null,rtTimer=null,faxSearchTimer=null;
+function stopRealtime(){
+  if(!rtChannel)return;
+  try{sb.removeChannel(rtChannel)}catch(_){}
+  rtChannel=null;
+}
 function startRealtime(){
-  if(rtChannel)return;
+  if(rtChannel||document.visibilityState==='hidden')return;
   try{
     rtChannel=sb.channel('mps-live')
-      .on('postgres_changes',{event:'*',schema:'public',table:'faxes'},()=>{
+      .on('postgres_changes',{event:'*',schema:'public',table:'faxes'},payload=>{
         clearTimeout(rtTimer);
-        rtTimer=setTimeout(()=>{if(sheet.hidden)load().catch(()=>{})},800);
+        rtTimer=setTimeout(()=>{if(sheet.hidden)applyFaxEvent(payload).catch(()=>{})},800);
       })
-      .on('postgres_changes',{event:'*',schema:'public',table:'devices'},()=>{
+      .on('postgres_changes',{event:'*',schema:'public',table:'devices'},payload=>{
         clearTimeout(rtTimer);
-        rtTimer=setTimeout(()=>{if(sheet.hidden)load().catch(()=>{})},800);
+        rtTimer=setTimeout(()=>{if(sheet.hidden)applyDeviceEvent(payload).catch(()=>{})},800);
       })
       .subscribe();
   }catch(e){console.error('realtime',e)}
+}
+async function applyFaxEvent(payload){
+  const id=payload&&((payload.new&&payload.new.id)||(payload.old&&payload.old.id));
+  if(payload&&payload.eventType==='DELETE'&&id){
+    S.faxes=(S.faxes||[]).filter(f=>f.id!==id);
+    S.faxRows=(S.faxRows||[]).filter(f=>f.id!==id);
+  }else if(id){
+    const {data}=await sb.from('faxes').select(faxCols).eq('id',id).maybeSingle();
+    if(data){
+      rememberFaxes([data]);
+      const rows=S.faxRows||[];
+      const i=rows.findIndex(f=>f.id===id);
+      if(i>=0)rows[i]=Object.assign({},rows[i],data);
+      else if((ui.faxPage||0)===0)rows.unshift(data);
+      S.faxRows=rows.slice(0,FaxList.FAX_PAGE);
+    }
+  }
+  if(ui.mode==='portal'||ui.tab==='fax'||ui.tab==='home'){
+    try{await loadFaxInbox()}catch(_){}
+  }
+  render();
+}
+async function applyDeviceEvent(payload){
+  const id=payload&&((payload.new&&payload.new.id)||(payload.old&&payload.old.id));
+  if(!id||!S.devices||!S.devices.length)return;
+  if(payload.eventType==='DELETE'){S.devices=S.devices.filter(d=>d.id!==id);render();return}
+  const {data}=await sb.from('devices').select('*').eq('id',id).maybeSingle();
+  if(!data)return;
+  const i=S.devices.findIndex(d=>d.id===id);
+  if(i>=0)S.devices[i]=data;else S.devices.push(data);
+  render();
 }
 async function boot(){
   const {data:{session}}=await sb.auth.getSession();
@@ -586,7 +761,7 @@ function renderTabs(){
   const badge={
     toner:S.devices.filter(d=>lowKeys(d).length||S.orders.some(o=>o.device_id===d.id&&o.status==='요청')).length,
     support:S.tickets.filter(t=>t.status==='접수').length,
-    fax:S.faxes.filter(f=>!f.is_read&&f.folder!=='trash').length,
+    fax:S.faxUnread||0,
     billing:S.devices.filter(d=>!bill(d.id,thisMonth)).length,
     platform:S.requests.filter(r=>r.status==='접수').length,
     accounts:S.profiles.filter(p=>p.role==='client'&&!p.client_id).length};
@@ -594,11 +769,13 @@ function renderTabs(){
 }
 function render(){
   if(!me)return;
+  const keep=document.activeElement&&document.activeElement.id==='faxQ'?document.activeElement.selectionStart:null;
   renderTabs();
   document.querySelectorAll('.mode button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===ui.mode));
   const app=$('#app');
   if(ui.mode==='portal'){app.innerHTML=vPortal();return}
   app.innerHTML=({home:vHome,clients:vClients,devices:vDevices,billing:vBilling,toner:vToner,support:vSupport,fax:vFax,platform:vPlatform,accounts:vAccounts}[ui.tab]||vHome)();
+  if(keep!=null){const el=$('#faxQ');if(el){el.focus();try{el.setSelectionRange(keep,keep)}catch(_){}}}
 }
 function meter(lab,n,col,foot,note){
   return `<div class="meter"><span class="bar" style="background:${col}"></span><div style="flex:1;min-width:0"><div class="lab">${lab}</div><div class="big num">${nf(n)}<i>${foot}</i></div></div>${note?`<div class="mnote">${note}</div>`:''}</div>`;
@@ -731,11 +908,11 @@ const myBranches=()=>S.clients||[];
 const isGrouped=()=>!isAdmin()&&myBranches().length>1;
 const bshort=s=>String(s||'').replace(/^.*?(?=\S+지사)/,'').trim()||String(s||'');
 const bname=id=>{const c=(S.clients||[]).find(x=>x.id===id);return c?bshort(c.name):'다른 지사'};
-const newFax=id=>S.faxes.filter(f=>f.client_id===id&&!f.is_read&&(f.folder||'inbox')!=='trash').length;
+const newFax=id=>(S.faxUnreadBy&&S.faxUnreadBy[id])||0;
 const fsize=n=>n?(n<1024?n+'B':n<1048576?(n/1024).toFixed(1)+'KB':(n/1048576).toFixed(1)+'MB'):'';
 const fext=f=>{const m=(f.file_name||'').match(/\.([a-z0-9]+)$/i);return m?m[1].toUpperCase():(f.file_path||f.file_name?'PDF':'')};
-const faxKindKey=f=>f&&f.kind==='comwel'?'comwel':f&&f.kind==='email'?'email':'fax';
-const faxKindLabel=f=>faxKindKey(f)==='comwel'?'공단메일':faxKindKey(f)==='email'?'메일':'팩스';
+const faxKindKey=f=>FaxList.faxKindKey(f);
+const faxKindLabel=f=>FaxList.faxKindLabel(faxKindKey(f));
 const faxKindPill=f=>{const k=faxKindKey(f);return `<span class="pill ${k}">${faxKindLabel(f)}</span>`};
 function faxItem(f,admin){
   return `<div class="item"><div class="main"><div class="t">${esc(f.title||f.file_name||'제목 없음')} ${faxKindPill(f)} ${!f.is_read?'<span class="pill new">새 팩스</span>':''}${f.source==='agent'?'<span class="pill">자동 수신</span>':''}</div>
@@ -754,27 +931,14 @@ async function markRead(ids){
 }
 function faxBox(list,admin,opt){
   opt=opt||{};
-  const src=list;
-  // 지금 보고 있는 범위(지사 한 곳 또는 묶음 전체)
-  const scope=opt.scope||myBranches().map(c=>c.id);
-  const inSc=id=>scope.indexOf(id)>=0;
-  const fwAll=S.forwards||[];
-  const fwIn=fwAll.filter(w=>inSc(w.to_client));
-  const fwOut=fwAll.filter(w=>inSc(w.from_client));
-  const rowsOf=ws=>{const seen={},out=[];ws.forEach(w=>{if(seen[w.fax_id])return;
-    const f=S.faxes.find(x=>x.id===w.fax_id);if(!f)return;seen[w.fax_id]=1;
-    const r={};for(const k in f)r[k]=f[k];r._fw=w;out.push(r)});return out};
   const isFw=ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out';
   if(isFw&&!opt.group)ui.faxFolder='inbox';
   const q=(ui.faxQ||'').trim();
-  const base=ui.faxFolder==='fwd_in'?rowsOf(fwIn)
-            :ui.faxFolder==='fwd_out'?rowsOf(fwOut)
-            :src.filter(f=>(f.folder||'inbox')===ui.faxFolder);
-  const fil=base
-    .filter(f=>!ui.faxKind||faxKindKey(f)===ui.faxKind)
-    .filter(f=>!q||[f.title,f.keyword,f.file_name,f.from_number,f.mail_from,f.mail_subject,faxKindLabel(f)].some(v=>(v||'').includes(q)));
-  const cnt=k=>k==='fwd_in'?rowsOf(fwIn).length:k==='fwd_out'?rowsOf(fwOut).length
-             :src.filter(f=>(f.folder||'inbox')===k).length;
+  const fil=S.faxRows||[];
+  const cnt=k=>(S.faxCounts&&S.faxCounts[k])||0;
+  const total=S.faxMatch||0;
+  const pages=Math.max(1,FaxList.lastPage(total)+1);
+  const page=Math.min(ui.faxPage||0,pages-1);
   const TABS=FOLDERS.concat(opt.group?[['fwd_in','전달받은'],['fwd_out','전달한']]:[]);
   // 지사 칸: 전체 보기에서는 늘, 지사 한 곳에서는 전달 칸에서만 보여 준다
   const showB=opt.branch===true||(opt.branch==='fw'&&isFw);
@@ -782,8 +946,10 @@ function faxBox(list,admin,opt){
   const dis=n?'':'disabled';
   return `<div class="toolbar">
     <div class="mode" style="margin:0">${TABS.map(([k,nm])=>`<button data-act="fax-folder" data-v="${k}" aria-pressed="${ui.faxFolder===k}">${nm} ${cnt(k)}</button>`).join('')}</div>
-    <div class="mode" style="margin:0">${[['','전체'],['fax','팩스'],['email','메일'],['comwel','공단메일']].map(([k,nm])=>`<button data-act="fax-kind" data-v="${k}" aria-pressed="${(ui.faxKind||'')===k}">${nm}</button>`).join('')}</div>
+    <div class="mode" style="margin:0">${[['','전체'],['fax','팩스'],['scan','스캔'],['email','메일'],['comwel','공단메일']].map(([k,nm])=>`<button data-act="fax-kind" data-v="${k}" aria-pressed="${(ui.faxKind||'')===k}">${nm}</button>`).join('')}</div>
     <input id="faxQ" value="${esc(ui.faxQ||'')}" placeholder="문서명·검색어·발신번호 검색" style="flex:1;min-width:160px">
+    <input id="faxFrom" type="date" value="${esc(ui.faxFrom||'')}" aria-label="시작일">
+    <input id="faxTo" type="date" value="${esc(ui.faxTo||'')}" aria-label="종료일">
     <button class="btn" data-act="fax-fetch">지금 확인</button>
     ${admin?`<button class="btn" data-act="fax-ai" title="팩스 내용을 읽어 문서명과 검색어를 채워요">제목 자동${n?' '+n:''}</button>`:''}
     ${admin?'<button class="btn primary" data-act="add-fax">팩스 등록</button>':''}
@@ -817,10 +983,14 @@ function faxBox(list,admin,opt){
    :'<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:20px">문서가 없어요.</td></tr>'}
   </tbody></table></div>
   <div class="toolbar" style="margin-top:8px;justify-content:center">
-    <span style="font-size:13px;color:var(--muted)">${q?`${nf(fil.length)}건 찾음 · `:''}지금까지 들어온 ${nf(list.length)}건을 모두 불러왔어요</span></div>`;
+    <span style="font-size:13px;color:var(--muted)">${q?`${nf(total)}건 찾음 · `:''}${nf(total)}건 중 ${total?nf(page*FaxList.FAX_PAGE+1):0}–${nf(Math.min(total,(page+1)*FaxList.FAX_PAGE))}건</span>
+    <button class="btn sm" data-act="fax-page" data-v="prev" ${page<=0?'disabled':''}>이전</button>
+    <button class="btn sm" data-act="fax-page" data-v="next" ${page>=pages-1?'disabled':''}>다음</button>
+    <button class="btn sm" data-act="fax-page" data-v="last" ${page>=pages-1?'disabled':''}>마지막</button>
+    <button class="btn sm" data-act="fax-more" ${page>=pages-1?'disabled':''}>더 보기</button></div>`;
 }
 function vFax(){
-  const un=S.faxes.filter(f=>!f.client_id&&(f.folder||'inbox')!=='trash').length;
+  const un=S.faxUnassigned||0;
   const on=(S.erpForward||[]).filter(x=>x.enabled).length;
   return `<h1>팩스</h1><p class="sub">메일로 들어온 팩스가 자동으로 쌓여요. 문서명과 검색어를 적어 두면 나중에 찾기 쉬워요.</p>
   ${un?`<div class="note" style="margin:0 0 12px">거래처가 정해지지 않은 팩스 ${un}건이 있어요. 표의 [거래처 지정]에서 골라 주면 그 회사 화면에 바로 보여요.</div>`:''}
@@ -870,26 +1040,26 @@ function vDeviceFocus(d){
 function vPortalAll(){
   const cs=myBranches();
   const ids=cs.map(c=>c.id);
-  const faxes=S.faxes.filter(f=>ids.indexOf(f.client_id)>=0);
+  const faxes=S.faxRows||[];
   const devs=S.devices.filter(d=>ids.indexOf(d.client_id)>=0);
-  const unread=faxes.filter(f=>!f.is_read&&(f.folder||'inbox')!=='trash').length;
+  const unread=S.faxUnread||0;
+  const faxTotal=(S.faxCounts.inbox||0)+(S.faxCounts.archive||0)+(S.faxCounts.trash||0);
   const low=devs.filter(d=>lowKeys(d).length).length;
   const fwIn=(S.forwards||[]).filter(w=>ids.indexOf(w.to_client)>=0).length;
   return `<div class="phead"><div class="l"><h1>내 지사 ${cs.length}곳</h1>
     <p class="sub">${cs.map(c=>esc(bshort(c.name))).join(' · ')}</p></div></div>
   <div class="stats">
     <button class="stat ${unread?'alert':''}" data-act="p-all"><div class="v">${nf(unread)}건</div><div class="k">안 읽은 팩스</div></button>
-    <button class="stat"><div class="v">${nf(faxes.length)}건</div><div class="k">전체 문서</div></button>
+    <button class="stat"><div class="v">${nf(faxTotal)}건</div><div class="k">전체 문서</div></button>
     <button class="stat ${low?'alert':''}"><div class="v">${low}대</div><div class="k">토너 부족</div></button>
     <button class="stat"><div class="v">${nf(fwIn)}건</div><div class="k">전달받은 문서</div></button>
   </div>
   <div class="sec"><div class="sec-h"><h2>지사별 현황</h2></div>
     <div class="list">${cs.map(c=>{
-      const fx=faxes.filter(f=>f.client_id===c.id);
-      const un=fx.filter(f=>!f.is_read&&(f.folder||'inbox')!=='trash').length;
+      const un=newFax(c.id);
       const dv=devs.filter(d=>d.client_id===c.id);
       return `<div class="item"><div class="main"><div class="t">${esc(bshort(c.name))} ${un?`<span class="pill new">새 팩스 ${un}</span>`:''}</div>
-      <div class="m">문서 ${nf(fx.length)}건 · 장비 ${dv.length}대${dv.filter(d=>lowKeys(d).length).length?' · 토너 부족 '+dv.filter(d=>lowKeys(d).length).length+'대':''}</div></div>
+      <div class="m">장비 ${dv.length}대${dv.filter(d=>lowKeys(d).length).length?' · 토너 부족 '+dv.filter(d=>lowKeys(d).length).length+'대':''}</div></div>
       <div class="acts"><button class="btn sm" data-act="p-client" data-id="${c.id}">이 지사 보기</button></div></div>`}).join('')}</div></div>
   <div class="sec"><div class="sec-h"><h2>팩스 수신함 (전체)</h2></div>
     ${faxBox(faxes,false,{branch:true,group:true,scope:ids})}</div>`;
@@ -918,9 +1088,9 @@ function vPortal(){
   if(ui.deviceView){const fd=S.devices.find(x=>x.id===ui.deviceView&&x.client_id===cid);if(fd)return vDeviceFocus(fd);ui.deviceView=null}
   const c=S.clients.find(x=>x.id===cid)||{name:''};
   const devs=S.devices.filter(d=>d.client_id===cid),b=clientBill(cid,thisMonth);
-  const faxes=S.faxes.filter(f=>f.client_id===cid),tks=S.tickets.filter(t=>t.client_id===cid),reqs=S.requests.filter(r=>r.client_id===cid);
+  const faxes=S.faxRows||[],tks=S.tickets.filter(t=>t.client_id===cid),reqs=S.requests.filter(r=>r.client_id===cid);
   let mono=0,color=0;b.rows.forEach(r=>{if(r.u){mono+=+r.u.used_mono;color+=+r.u.used_color}});
-  const unread=faxes.filter(f=>!f.is_read).length;
+  const unread=S.faxUnread||0;
   const inclM=devs.reduce((a,d)=>a+(+d.incl_mono||0),0),inclC=devs.reduce((a,d)=>a+(+d.incl_color||0),0);
   let ovM=0,ovC=0,curM=0,curC=0;b.rows.forEach(r=>{if(r.u){ovM+=+r.u.over_mono;ovC+=+r.u.over_color;curM+=+r.u.mono;curC+=+r.u.color}});
   const firstM=b.rows.length>0&&b.rows.every(r=>r.u&&r.u.first_reading);
@@ -1334,8 +1504,8 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('[data-close]')){pendingYes=null;closeSheet();return}
   if(e.target.closest('[data-act="ask-yes"]')){const fn=pendingYes;pendingYes=null;closeSheet();
     if(fn){try{await fn()}catch(err){toast(err.userMsg||errMsg(err));console.error(err)}}return}
-  const m=e.target.closest('[data-mode]');if(m){ui.mode=m.dataset.mode;render();scrollTo(0,0);return}
-  const t=e.target.closest('[data-tab]');if(t){ui.tab=t.dataset.tab;ui.mode='admin';render();scrollTo(0,0);return}
+  const m=e.target.closest('[data-mode]');if(m){ui.mode=m.dataset.mode;load().then(()=>scrollTo(0,0)).catch(err=>toast(errMsg(err)));return}
+  const t=e.target.closest('[data-tab]');if(t){ui.tab=t.dataset.tab;ui.mode='admin';load().then(()=>scrollTo(0,0)).catch(err=>toast(errMsg(err)));return}
   const a=e.target.closest('[data-act]');if(!a)return;
   const id=a.dataset.id,v=a.dataset.v;
   try{switch(a.dataset.act){
@@ -1442,14 +1612,36 @@ document.addEventListener('click',async e=>{
         toast('최신 내용으로 새로고침했어요');
       }catch(err){toast(errMsg(err))}
       break}
-    case'fax-folder':ui.faxFolder=v;ui.faxSel.clear();render();break;
-    case'fax-kind':ui.faxKind=v||'';ui.faxSel.clear();render();break;
-    case'fax-readall':{const q2=(ui.faxQ||'').trim();
-      const src=(ui.mode==='portal'?S.faxes.filter(f=>f.client_id===ui.portalClient):S.faxes);
-      const un=src.filter(f=>(f.folder||'inbox')===ui.faxFolder&&!f.is_read)
-        .filter(f=>!q2||[f.title,f.keyword,f.file_name,f.from_number].some(x=>(x||'').includes(q2)));
-      if(!un.length){toast('안 읽은 문서가 없어요');break}
-      await markRead(un.map(f=>f.id));toast(un.length+'건을 읽음 처리했어요');await load();break}
+    case'fax-folder':ui.faxFolder=v;ui.faxPage=0;ui.faxSel.clear();await load();break;
+    case'fax-kind':ui.faxKind=v||'';ui.faxPage=0;ui.faxSel.clear();await load();break;
+    case'fax-page':{
+      const last=FaxList.lastPage(S.faxMatch||0);
+      if(v==='prev')ui.faxPage=Math.max(0,(ui.faxPage||0)-1);
+      else if(v==='last')ui.faxPage=last;
+      else ui.faxPage=Math.min(last,(ui.faxPage||0)+1);
+      ui.faxSel.clear();await load();break}
+    case'fax-more':{
+      const last=FaxList.lastPage(S.faxMatch||0);
+      ui.faxPage=Math.min(last,(ui.faxPage||0)+1);
+      ui.faxSel.clear();await load();break}
+    case'fax-readall':{
+      const ids=[];
+      if(ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out'){
+        (S.faxRows||[]).filter(f=>!f.is_read).forEach(f=>ids.push(f.id));
+      }else{
+        let from=0;
+        for(;;){
+          let query=sb.from('faxes').select('id').eq('is_read',false).order('received_at',{ascending:false}).range(from,from+999);
+          query=FaxList.applyFaxFilters(query,faxFilterOpt({kind:''}));
+          const {data,error}=await query;
+          if(error)throw error;
+          (data||[]).forEach(r=>ids.push(r.id));
+          if(!data||data.length<1000)break;
+          from+=1000;
+        }
+      }
+      if(!ids.length){toast('안 읽은 문서가 없어요');break}
+      await markRead(ids);toast(ids.length+'건을 읽음 처리했어요');await load();break}
     case'fax-bulk':{const ids=[...ui.faxSel];if(!ids.length)break;
       if(v==='read'){const un=ids.filter(fid=>{const f=S.faxes.find(x=>x.id===fid);return f&&!f.is_read});
         if(!un.length){toast('이미 다 읽은 문서예요');ui.faxSel.clear();render();break}
@@ -1470,10 +1662,10 @@ document.addEventListener('click',async e=>{
         toast(gone+'건을 완전히 삭제했어요');await load()},true);break}
       for(const fid of ids)await q(sb.rpc('fax_update',{p_id:fid,p_title:null,p_keyword:null,p_folder:v}));
       ui.faxSel.clear();toast(v==='trash'?'휴지통으로 옮겼어요':v==='archive'?'보관함으로 옮겼어요':'받은 문서로 옮겼어요');await load();break}
-    case'p-all':ui.portalAll=true;ui.faxSel.clear();render();break;
-    case'p-client':ui.portalAll=false;ui.portalClient=id;ui.faxSel.clear();
+    case'p-all':ui.portalAll=true;ui.faxPage=0;ui.faxSel.clear();await load();break;
+    case'p-client':ui.portalAll=false;ui.portalClient=id;ui.faxPage=0;ui.faxSel.clear();
       if(ui.faxFolder==='fwd_in'||ui.faxFolder==='fwd_out')ui.faxFolder='inbox';
-      render();break;
+      await load();break;
     case'fax-fwd':{const ids=[...ui.faxSel];if(!ids.length)break;fwdForm(ids);break}
     case'fwd-cancel':{const ids=[...ui.faxSel];if(!ids.length)break;
       const ws=(S.forwards||[]).filter(w=>ids.indexOf(w.fax_id)>=0&&myBranches().some(c=>c.id===w.from_client));
@@ -1545,7 +1737,8 @@ document.addEventListener('click',async e=>{
 document.addEventListener('change',async e=>{
   if(e.target.id==='monthPick'){ui.month=e.target.value||thisMonth;render()}
   if(e.target.id==='devFilter'){ui.devFilter=e.target.value;render()}
-  if(e.target.id==='portalClient'){ui.portalClient=e.target.value;render()}
+  if(e.target.id==='portalClient'){ui.portalClient=e.target.value;ui.faxPage=0;load().catch(err=>toast(errMsg(err)))}
+  if(e.target.id==='faxFrom'||e.target.id==='faxTo'){ui[e.target.id]=e.target.value;ui.faxPage=0;load().catch(err=>toast(errMsg(err)))}
   if(e.target.dataset.faxClient){const v2=e.target.value;if(!v2)return;
     try{await q(sb.from('faxes').update({client_id:v2}).eq('id',e.target.dataset.faxClient));toast('거래처를 지정했어요');await load()}catch(err){toast(errMsg(err))}return}
   if(e.target.dataset.faxSel){e.target.checked?ui.faxSel.add(e.target.dataset.faxSel):ui.faxSel.delete(e.target.dataset.faxSel);render();return}
@@ -1554,7 +1747,7 @@ document.addEventListener('change',async e=>{
     box.querySelectorAll('[data-fax-sel]').forEach(i=>{on?ui.faxSel.add(i.dataset.faxSel):ui.faxSel.delete(i.dataset.faxSel)});render();return}
   if(e.target.dataset.faxTitle){try{await q(sb.rpc('fax_update',{p_id:e.target.dataset.faxTitle,p_title:e.target.value.trim(),p_keyword:null,p_folder:null}));toast('저장했어요');await load()}catch(err){toast(errMsg(err))}}
   if(e.target.dataset.faxKeyword){try{await q(sb.rpc('fax_update',{p_id:e.target.dataset.faxKeyword,p_title:null,p_keyword:e.target.value.trim(),p_folder:null}));toast('저장했어요');await load()}catch(err){toast(errMsg(err))}}
-  if(e.target.id==='faxQ'){ui.faxQ=e.target.value;render()}
+  if(e.target.id==='faxQ'){ui.faxQ=e.target.value;ui.faxPage=0;clearTimeout(faxSearchTimer);faxSearchTimer=setTimeout(()=>load().catch(()=>{}),300)}
   if(e.target.dataset.role){try{await q(sb.from('profiles').update({client_role:e.target.value}).eq('id',e.target.dataset.role));toast('권한을 바꿨어요');await load()}catch(err){toast(errMsg(err))}}
   if(e.target.dataset.link){try{await q(sb.from('profiles').update({client_id:e.target.value||null}).eq('id',e.target.dataset.link));toast('연결했어요');await load()}catch(err){toast(errMsg(err))}}
 });
@@ -1570,8 +1763,13 @@ document.addEventListener('blur',e=>{
   e.target.value=fmtYmd(e.target.value);
 },true);
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!sheet.hidden)closeSheet()});
-setInterval(()=>{if(me&&document.visibilityState==='visible'&&sheet.hidden)load().catch(()=>{})},15000);
-document.addEventListener('visibilitychange',()=>{if(me&&document.visibilityState==='visible'&&sheet.hidden)load().catch(()=>{})});
+setInterval(()=>{if(me&&document.visibilityState==='visible'&&sheet.hidden)load().catch(()=>{})},60000);
+document.addEventListener('visibilitychange',()=>{
+  if(!me)return;
+  if(document.visibilityState==='hidden'){stopRealtime();return}
+  startRealtime();
+  if(sheet.hidden)load().catch(()=>{});
+});
 sb.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT'){me=null;showLogin()}});
 boot().catch(err=>{console.error(err);showLogin(errMsg(err))});
 </script>

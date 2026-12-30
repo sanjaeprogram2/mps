@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/erp-forward.test.js tests/comwel-mail.test.js tests/comwel-fix.test.js tests/comwel-batch.test.js"
+    "test": "node --test tests/erp-forward.test.js tests/comwel-mail.test.js tests/comwel-fix.test.js tests/comwel-batch.test.js tests/fax-list.test.js"
   }
 }
