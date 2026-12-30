@@ -1,7 +1,10 @@
 // 새로 등록된 팩스 PDF를 공정ERP로 보낸다. 메일함(POP3)은 읽지 않는다.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
+  FORWARD_BATCH,
+  decodeFaxFileData,
   processForwardJob,
+  readFaxPdf,
   resolveIntakeUrl,
   safeLog,
 } from "../_shared/erp-forward.js";
@@ -54,7 +57,7 @@ Deno.serve(async (req) => {
     .lt("attempts", 8)
     .lte("next_retry_at", new Date().toISOString())
     .order("next_retry_at")
-    .limit(20);
+    .limit(FORWARD_BATCH);
 
   if (error) {
     console.log(JSON.stringify(safeLog("queue_read_failed")));
@@ -94,13 +97,35 @@ Deno.serve(async (req) => {
             bytes: new Uint8Array(await data.arrayBuffer()),
           });
         }
+        if (!out.length) {
+          const { data: stored } = await sb.from("faxes").select("file_data,file_name").eq("id", fax.id).maybeSingle();
+          if (stored?.file_data) {
+            out.push({
+              filename: stored.file_name || "attach.bin",
+              contentType: "application/octet-stream",
+              bytes: decodeFaxFileData(stored.file_data),
+            });
+          }
+        }
         return out;
       },
-      getPdf: async (fax: { file_path?: string }) => {
-        if (!fax?.file_path) throw new Error("no_file");
-        const { data, error: dlErr } = await sb.storage.from("faxes").download(fax.file_path);
-        if (dlErr || !data) throw new Error("download");
-        return new Uint8Array(await data.arrayBuffer());
+      getPdf: async (fax: { id: string; file_path?: string }) => {
+        const { data: row } = await sb.from("faxes").select("file_data,file_path,file_name").eq("id", fax.id).maybeSingle();
+        return readFaxPdf({
+          id: fax.id,
+          file_data: row?.file_data,
+          file_path: row?.file_path || fax.file_path,
+        }, {
+          download: async (path: string) => {
+            const { data, error: dlErr } = await sb.storage.from("faxes").download(path);
+            if (dlErr || !data) throw new Error("download");
+            return new Uint8Array(await data.arrayBuffer());
+          },
+          listAttachments: async (faxId: string) => {
+            const listed = await sb.from("fax_attachments").select("file_name,file_path,content_type").eq("fax_id", faxId);
+            return listed.error ? [] : (listed.data || []);
+          },
+        });
       },
       getBranchName: async (clientId: string) => {
         const { data } = await sb.from("clients").select("name").eq("id", clientId).maybeSingle();

@@ -8,6 +8,8 @@ import {
   buildSignedJsonRequest,
   bytesToBase64,
   classifyKind,
+  decodeFaxFileData,
+  readFaxPdf,
   planHistoricalBatch,
   processForwardJob,
   resolveIntakeUrl,
@@ -244,6 +246,46 @@ describe("꺼짐 상태", () => {
     );
     assert.equal(gate.ok, false);
     assert.equal(gate.reason, "before_enable");
+  });
+});
+
+describe("PDF 읽기", () => {
+  it("file_data base64 에서 PDF를 읽는다", async () => {
+    const b64 = Buffer.from(PDF).toString("base64");
+    const bytes = await readFaxPdf({ id: "1", file_data: b64 }, {});
+    assert.equal(new TextDecoder().decode(bytes), "%PDF-1.4 sample");
+  });
+
+  it("bytea hex 형식도 읽는다", () => {
+    const hex = "\\x" + Buffer.from(PDF).toString("hex");
+    const bytes = decodeFaxFileData(hex);
+    assert.equal(new TextDecoder().decode(bytes), "%PDF-1.4 sample");
+  });
+
+  it("file_data 가 없으면 file_path 저장소로 넘어간다", async () => {
+    let downloaded = "";
+    const bytes = await readFaxPdf({ id: "2", file_path: "a/b.pdf" }, {
+      download: async (path) => {
+        downloaded = path;
+        return PDF;
+      },
+    });
+    assert.equal(downloaded, "a/b.pdf");
+    assert.equal(bytes[0], 0x25);
+  });
+
+  it("첨부가 여러 개면 PDF 첨부를 고른다", async () => {
+    const bytes = await readFaxPdf({ id: "3" }, {
+      listAttachments: async () => ([
+        { file_name: "note.hwp", file_path: "x/note.hwp", content_type: "application/x-hwp" },
+        { file_name: "scan.pdf", file_path: "x/scan.pdf", content_type: "application/pdf" },
+      ]),
+      download: async (path) => {
+        assert.equal(path, "x/scan.pdf");
+        return PDF;
+      },
+    });
+    assert.equal(new TextDecoder().decode(bytes).startsWith("%PDF"), true);
   });
 });
 

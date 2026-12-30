@@ -4,6 +4,8 @@ export const DEFAULT_INTAKE_PATH = "/api/intake/v1/fax";
 export const MAX_ATTEMPTS = 8;
 export const RETRY_SECONDS = [60, 300, 900, 1800, 3600, 7200, 14400, 28800];
 export const MAX_COMWEL_ATTACHMENTS = 20;
+export const MAX_PDF_BYTES = 20 * 1024 * 1024;
+export const FORWARD_BATCH = 5;
 
 const te = new TextEncoder();
 
@@ -90,6 +92,51 @@ function concatBytes(parts) {
     o += p.length;
   }
   return out;
+}
+
+export function decodeFaxFileData(value) {
+  if (value == null || value === "") return null;
+  if (value instanceof Uint8Array) return value;
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) return new Uint8Array(value);
+  let s = String(value).trim();
+  if (!s) return null;
+  const comma = s.indexOf(",");
+  if (s.startsWith("data:") && comma >= 0) s = s.slice(comma + 1).trim();
+  if (s.startsWith("\\x") || s.startsWith("\\X")) {
+    const hex = s.slice(2);
+    if (hex.length % 2 !== 0 || /[^0-9a-fA-F]/.test(hex)) throw new Error("bad_file_data");
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  const clean = s.replace(/\s+/g, "");
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function assertPdfBytes(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (data.length < 4) throw new Error("not_pdf");
+  const head = String.fromCharCode(data[0], data[1], data[2], data[3]);
+  if (head !== "%PDF") throw new Error("not_pdf");
+  if (data.length > MAX_PDF_BYTES) throw new Error("pdf_too_large");
+  return data;
+}
+
+export async function readFaxPdf(fax, io) {
+  if (fax?.file_data) return assertPdfBytes(decodeFaxFileData(fax.file_data));
+  if (fax?.file_path && io?.download) return assertPdfBytes(await io.download(fax.file_path));
+  const attachments = io?.listAttachments ? await io.listAttachments(fax?.id) : [];
+  for (const att of attachments || []) {
+    const name = `${att.file_name || ""} ${att.file_path || ""}`.toLowerCase();
+    if (!name.includes(".pdf") && att.content_type !== "application/pdf") continue;
+    if (att.bytes) return assertPdfBytes(att.bytes);
+    if (att.file_path && io?.download) return assertPdfBytes(await io.download(att.file_path));
+  }
+  throw new Error("no_file");
 }
 
 export function bytesToBase64(bytes) {
@@ -236,7 +283,11 @@ export async function processForwardJob(job, deps) {
     let pdfBytes;
     try {
       pdfBytes = await deps.getPdf(fax);
-    } catch (_) {
+    } catch (err) {
+      if (err && err.message === "pdf_too_large") {
+        await deps.markSkipped(job.fax_id, "pdf_too_large");
+        return { action: "skip", reason: "pdf_too_large", log: safeLog("skip", { fax_id: job.fax_id, reason: "pdf_too_large" }) };
+      }
       const attempts = (job.attempts || 0) + 1;
       await deps.markRetry(job.fax_id, attempts, nextRetryAt(attempts, nowMs), "pdf_read_failed");
       return { action: "retry", reason: "pdf_read_failed", log: safeLog("retry", { fax_id: job.fax_id, reason: "pdf_read_failed", attempts }) };
