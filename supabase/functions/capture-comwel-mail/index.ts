@@ -1,8 +1,18 @@
 // 지사 팩스 메일함에서 comwel.or.kr 메일만 공단메일로 저장한다.
 // 기존 fetch-fax-mail 의 POP3 팩스 처리는 호출하지 않고, 메일도 지우지 않는다.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { captureAuthResult, parseRfc822, safeMailLog, shouldRecordSeen } from "../_shared/comwel-mail.js";
-import { pop3FetchMessages, pop3Host } from "../_shared/pop3s.js";
+import {
+  CAPTURE_FULL_LIMIT,
+  CAPTURE_HEADER_LIMIT,
+  CAPTURE_WALL_MS,
+  captureAuthResult,
+  isComwelHeaderBlock,
+  parseRfc822,
+  pickRoundRobinAccount,
+  safeMailLog,
+  shouldRecordSeen,
+} from "../_shared/comwel-mail.js";
+import { pop3Host, pop3ScanMailbox } from "../_shared/pop3s.js";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -89,35 +99,54 @@ Deno.serve(async (req) => {
 
   let saved = 0;
   let skipped = 0;
-  for (const acc of accounts || []) {
-    if (!acc?.username || !acc?.password || !acc?.client_id) continue;
+  const startedAt = Date.now();
+  const usable = (accounts || []).filter((a: { username?: string; password?: string; client_id?: string }) => a?.username && a?.password && a?.client_id);
+  usable.sort((a: { id: string }, b: { id: string }) => String(a.id).localeCompare(String(b.id)));
+  const acc = pickRoundRobinAccount(usable, startedAt);
+  if (!acc) return json({ ok: true, saved, skipped, mailbox: null });
+
+  const known: string[] = [];
+  for (let from = 0; from < 20000; from += 1000) {
     const { data: seenRows } = await sb
       .from("comwel_mail_seen")
       .select("uidl")
-      .eq("account_id", String(acc.id));
-    const known = (seenRows || []).map((r: { uidl: string }) => r.uidl);
-    let messages: { uidl: string; raw: string }[] = [];
-    try {
-      messages = await pop3FetchMessages({
-        host: pop3Host(acc.host),
-        username: acc.username,
-        password: acc.password,
-        knownUidls: known,
-      });
-    } catch (_) {
-      console.log(JSON.stringify(safeMailLog("pop3_failed", { account_id: String(acc.id), reason: "connect" })));
-      continue;
-    }
+      .eq("account_id", String(acc.id))
+      .range(from, from + 999);
+    for (const row of seenRows || []) known.push(row.uidl);
+    if (!seenRows || seenRows.length < 1000) break;
+  }
 
-    for (const msg of messages) {
-      const parsed = parseRfc822(msg.raw);
-      if (!parsed.comwel) {
+  let scan: { items: { uidl: string; raw: string; comwel: boolean }[]; pending: number; stoppedEarly: boolean };
+  try {
+    scan = await pop3ScanMailbox({
+      host: pop3Host(acc.host),
+      username: acc.username,
+      password: acc.password,
+      knownUidls: known,
+      headerLimit: CAPTURE_HEADER_LIMIT,
+      fullLimit: CAPTURE_FULL_LIMIT,
+      deadlineMs: startedAt + CAPTURE_WALL_MS,
+      isComwelHeaders: isComwelHeaderBlock,
+    });
+  } catch (_) {
+    console.log(JSON.stringify(safeMailLog("pop3_failed", { account_id: String(acc.id), reason: "connect" })));
+    return json({ ok: true, saved, skipped, mailbox: String(acc.id), error: "pop3" });
+  }
+
+  for (const msg of scan.items) {
+      if (Date.now() - startedAt >= CAPTURE_WALL_MS) break;
+      if (!msg.comwel) {
         if (shouldRecordSeen({ isComwel: false, saved: false, attachmentsSaved: false })) {
           await sb.from("comwel_mail_seen").upsert({
             account_id: String(acc.id),
             uidl: msg.uidl,
           });
         }
+        skipped += 1;
+        continue;
+      }
+      const parsed = parseRfc822(msg.raw);
+      if (!parsed.comwel) {
         skipped += 1;
         continue;
       }
@@ -187,10 +216,16 @@ Deno.serve(async (req) => {
       } else {
         console.log(JSON.stringify(safeMailLog("save_incomplete", { account_id: String(acc.id), reason: "retry" })));
       }
-    }
   }
 
-  return json({ ok: true, saved, skipped });
+  return json({
+    ok: true,
+    saved,
+    skipped,
+    mailbox: String(acc.id),
+    pending: scan.pending,
+    stopped_early: scan.stoppedEarly,
+  });
 });
 
 function cronAuthorizedSafe(secret: string, header: string) {

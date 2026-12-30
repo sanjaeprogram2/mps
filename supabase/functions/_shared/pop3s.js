@@ -1,14 +1,17 @@
-/** POP3S 읽기. 메일을 지우지 않고(DELE 없음) UIDL로 이미 본 공단메일만 건너뛴다. */
+/** POP3S 읽기. 메일을 지우지 않는다. 공단메일이 아니면 헤더만 본다. */
 
-export async function pop3FetchMessages({ host, port = 995, username, password, knownUidls = [], limit = 40 }) {
-  const conn = await Deno.connectTls({ hostname: host, port });
+function createReader(conn) {
   const reader = conn.readable.getReader();
-  const writer = conn.writable.getWriter();
   let buf = new Uint8Array();
+  let start = 0;
 
   async function readMore() {
     const { value, done } = await reader.read();
     if (done) return false;
+    if (start > 0) {
+      buf = buf.slice(start);
+      start = 0;
+    }
     const next = new Uint8Array(buf.length + value.length);
     next.set(buf, 0);
     next.set(value, buf.length);
@@ -18,16 +21,17 @@ export async function pop3FetchMessages({ host, port = 995, username, password, 
 
   async function readLine() {
     while (true) {
-      for (let i = 0; i < buf.length - 1; i++) {
+      for (let i = start; i < buf.length - 1; i++) {
         if (buf[i] === 13 && buf[i + 1] === 10) {
-          const line = new TextDecoder().decode(buf.slice(0, i));
-          buf = buf.slice(i + 2);
+          const line = new TextDecoder().decode(buf.subarray(start, i));
+          start = i + 2;
           return line;
         }
       }
       if (!(await readMore())) {
-        const line = new TextDecoder().decode(buf);
+        const line = new TextDecoder().decode(buf.subarray(start));
         buf = new Uint8Array();
+        start = 0;
         return line;
       }
     }
@@ -43,16 +47,34 @@ export async function pop3FetchMessages({ host, port = 995, username, password, 
     return chunks.join("\r\n");
   }
 
+  return { reader, readLine, readDot };
+}
+
+export async function pop3ScanMailbox({
+  host,
+  port = 995,
+  username,
+  password,
+  knownUidls = [],
+  headerLimit = 12,
+  fullLimit = 2,
+  deadlineMs = Date.now() + 12000,
+  isComwelHeaders,
+}) {
+  const conn = await Deno.connectTls({ hostname: host, port });
+  const writer = conn.writable.getWriter();
+  const io = createReader(conn);
+
   async function cmd(line, multi = false) {
     await writer.write(new TextEncoder().encode(line + "\r\n"));
-    const first = await readLine();
+    const first = await io.readLine();
     if (!first.startsWith("+OK")) throw new Error("pop3_cmd");
     if (!multi) return first;
-    return readDot();
+    return io.readDot();
   }
 
   try {
-    const greet = await readLine();
+    const greet = await io.readLine();
     if (!greet.startsWith("+OK")) throw new Error("pop3_greet");
     await cmd("USER " + username);
     await cmd("PASS " + password);
@@ -61,20 +83,36 @@ export async function pop3FetchMessages({ host, port = 995, username, password, 
     const pending = [];
     for (const line of uidlText.split(/\r?\n/)) {
       const m = line.trim().match(/^(\d+)\s+(\S+)/);
-      if (!m) continue;
-      if (known.has(m[2])) continue;
+      if (!m || known.has(m[2])) continue;
       pending.push({ num: m[1], uidl: m[2] });
     }
-    const batch = pending.slice(-Math.max(1, limit));
+    const batch = pending.slice(0, Math.max(0, headerLimit));
     const items = [];
+    let fullFetched = 0;
+    let stoppedEarly = false;
     for (const row of batch) {
+      if (Date.now() >= deadlineMs) {
+        stoppedEarly = true;
+        break;
+      }
+      const headers = await cmd("TOP " + row.num + " 0", true);
+      const comwel = isComwelHeaders ? isComwelHeaders(headers) : false;
+      if (!comwel) {
+        items.push({ uidl: row.uidl, headers, raw: "", comwel: false });
+        continue;
+      }
+      if (fullFetched >= fullLimit || Date.now() >= deadlineMs) {
+        stoppedEarly = true;
+        break;
+      }
       const raw = await cmd("RETR " + row.num, true);
-      items.push({ uidl: row.uidl, raw });
+      fullFetched += 1;
+      items.push({ uidl: row.uidl, headers, raw, comwel: true });
     }
     try { await cmd("QUIT"); } catch (_) {}
-    return items;
+    return { items, pending: pending.length, stoppedEarly, fullFetched };
   } finally {
-    try { reader.releaseLock(); } catch (_) {}
+    try { io.reader.releaseLock(); } catch (_) {}
     try { writer.releaseLock(); } catch (_) {}
     try { conn.close(); } catch (_) {}
   }

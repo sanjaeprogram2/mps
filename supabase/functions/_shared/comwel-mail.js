@@ -22,6 +22,45 @@ export function isComwelSender(fromHeader) {
   return d === "comwel.or.kr" || d.endsWith(".comwel.or.kr");
 }
 
+export function fromHeaderOf(headerText) {
+  const unfolded = String(headerText || "").replace(/\r?\n[ \t]+/g, " ");
+  for (const line of unfolded.split(/\r?\n/)) {
+    if (/^from:/i.test(line)) return line.slice(5).trim();
+  }
+  return "";
+}
+
+export function isComwelHeaderBlock(headerText) {
+  return isComwelSender(fromHeaderOf(headerText));
+}
+
+export const CAPTURE_HEADER_LIMIT = 12;
+export const CAPTURE_FULL_LIMIT = 2;
+export const CAPTURE_WALL_MS = 12000;
+
+export function pickRoundRobinAccount(accounts, nowMs = Date.now()) {
+  const list = (accounts || []).filter((a) => a && a.id != null);
+  if (!list.length) return null;
+  const idx = Math.floor(nowMs / 60000) % list.length;
+  return list[idx];
+}
+
+export function planHeaderBatch(uidlRows, knownUidls, limit = CAPTURE_HEADER_LIMIT) {
+  const known = knownUidls instanceof Set ? knownUidls : new Set(knownUidls || []);
+  const pending = [];
+  for (const row of uidlRows || []) {
+    if (!row || !row.uidl || known.has(row.uidl)) continue;
+    pending.push(row);
+  }
+  return pending.slice(0, Math.max(0, limit));
+}
+
+export function shouldStopCapture({ startedAt, nowMs = Date.now(), wallMs = CAPTURE_WALL_MS, fullFetched = 0, fullLimit = CAPTURE_FULL_LIMIT }) {
+  if (nowMs - startedAt >= wallMs) return true;
+  if (fullFetched >= fullLimit) return true;
+  return false;
+}
+
 export function decodeEncodedWord(value) {
   return String(value || "").replace(/=\?([^?]+)\?([bqBQ])\?([^?]*)\?=/g, (_, cs, enc, data) => {
     try {
