@@ -73,11 +73,11 @@ Deno.serve(async (req) => {
         return { ok: res.ok, status: res.status, body };
       },
       getFax: async (id: string) => {
-        const { data } = await sb.from("faxes").select("id,keyword,keyword_prev,received_at").eq("id", id).maybeSingle();
+        const { data } = await sb.from("faxes").select("id,keyword,received_at").eq("id", id).maybeSingle();
         return data;
       },
-      saveKeyword: async (id: string, patch: { keyword: string; keyword_prev?: string }) => {
-        await sb.from("faxes").update(patch).eq("id", id);
+      saveKeyword: async (id: string, patch: { keyword: string }) => {
+        await sb.from("faxes").update(patch).eq("id", id).or("keyword.is.null,keyword.eq.");
       },
     });
     console.log(JSON.stringify({ event: "fax_staff_sync", updated: result.updated || 0, skipped: result.skipped || "" }));

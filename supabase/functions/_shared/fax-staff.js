@@ -38,11 +38,8 @@ export function faxIsNewEnough(fax, checkpointIso) {
 export function keywordPatch(fax, staffName) {
   const staff = String(staffName || "").trim();
   const current = String(fax?.keyword || "").trim();
-  if (!staff) return null;
-  if (current === staff) return null;
-  const patch = { keyword: staff };
-  if (current && !String(fax?.keyword_prev || "").trim()) patch.keyword_prev = current;
-  return patch;
+  if (!staff || current) return null;
+  return { keyword: staff };
 }
 
 export function nextCheckpoint(body, fallback) {
