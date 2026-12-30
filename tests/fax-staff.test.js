@@ -36,10 +36,11 @@ describe("담당자 검색어", () => {
     assert.equal(faxIsNewEnough({ received_at: "2026-12-30T09:00:00Z" }, "2026-12-30T08:00:00Z"), true);
   });
 
-  it("기존 검색어가 있으면 keyword_prev 에 남기고 담당자 이름으로 바꾼다", () => {
-    assert.deepEqual(keywordPatch({ keyword: "양현준" }, "안재훈"), { keyword: "안재훈", keyword_prev: "양현준" });
-    assert.equal(keywordPatch({ keyword: "안재훈" }, "안재훈"), null);
+  it("검색어가 비어 있을 때만 담당자 이름을 넣는다", () => {
     assert.deepEqual(keywordPatch({ keyword: "" }, "안재훈"), { keyword: "안재훈" });
+    assert.deepEqual(keywordPatch({ keyword: null }, "안재훈"), { keyword: "안재훈" });
+    assert.equal(keywordPatch({ keyword: "김민수" }, "안재훈"), null);
+    assert.equal(keywordPatch({ keyword: "안재훈" }, "안재훈"), null);
   });
 });
 
@@ -100,6 +101,7 @@ describe("결과 동기화", () => {
             items: [
               { mps_doc_id: "old", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:10:00Z" },
               { mps_doc_id: "new", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:20:00Z" },
+              { mps_doc_id: "manual", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:25:00Z" },
               { mps_doc_id: "skip", match: "unmatched", staff_name: "안재훈", updated_at: "2026-12-30T08:30:00Z" },
             ],
             next_since: "2026-12-30T08:30:00.000Z",
@@ -108,13 +110,14 @@ describe("결과 동기화", () => {
       },
       getFax: async (id) => {
         if (id === "old") return { id, keyword: "", received_at: "2026-12-29T00:00:00Z" };
-        if (id === "new") return { id, keyword: "메모", received_at: "2026-12-30T08:15:00Z" };
+        if (id === "new") return { id, keyword: "", received_at: "2026-12-30T08:15:00Z" };
+        if (id === "manual") return { id, keyword: "김민수", received_at: "2026-12-30T08:16:00Z" };
         return null;
       },
       saveKeyword: async (id, patch) => { patches.push({ id, patch }); },
     });
     assert.equal(result.updated, 1);
-    assert.deepEqual(patches, [{ id: "new", patch: { keyword: "안재훈", keyword_prev: "메모" } }]);
+    assert.deepEqual(patches, [{ id: "new", patch: { keyword: "안재훈" } }]);
     assert.equal(saved.since, "2026-12-30T08:30:00.000Z");
     assert.equal(saved.cutoff, "2026-12-30T08:00:00.000Z");
   });
