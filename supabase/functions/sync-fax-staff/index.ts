@@ -73,11 +73,33 @@ Deno.serve(async (req) => {
         return { ok: res.ok, status: res.status, body };
       },
       getFax: async (id: string) => {
-        const { data } = await sb.from("faxes").select("id,keyword,received_at").eq("id", id).maybeSingle();
-        return data;
+        const full = await sb.from("faxes").select("id,client_id,keyword,title,title_auto,title_learned,received_at").eq("id", id).maybeSingle();
+        if (!full.error) return full.data;
+        const basic = await sb.from("faxes").select("id,client_id,keyword,title,received_at").eq("id", id).maybeSingle();
+        return basic.data;
+      },
+      getBranchName: async (clientId: string) => {
+        if (!clientId) return "";
+        const { data } = await sb.from("clients").select("name").eq("id", clientId).maybeSingle();
+        return data?.name || "";
+      },
+      loadPatterns: async () => {
+        const { data, error } = await sb.from("title_patterns").select("doc_kind,suffix,count");
+        return error ? [] : (data || []);
+      },
+      markLearned: async (id: string) => {
+        await sb.from("faxes").update({ title_learned: true }).eq("id", id);
+      },
+      savePattern: async (docKind: string, suffix: string) => {
+        const { data } = await sb.from("title_patterns").select("count").eq("doc_kind", docKind).eq("suffix", suffix).maybeSingle();
+        const count = (data?.count || 0) + 1;
+        await sb.from("title_patterns").upsert({ doc_kind: docKind, suffix, count });
       },
       saveKeyword: async (id: string, patch: { keyword: string }) => {
         await sb.from("faxes").update(patch).eq("id", id).or("keyword.is.null,keyword.eq.");
+      },
+      saveTitle: async (id: string, patch: { title: string; title_auto: boolean }) => {
+        await sb.from("faxes").update(patch).eq("id", id).or("title.is.null,title.eq.");
       },
     });
     console.log(JSON.stringify({ event: "fax_staff_sync", updated: result.updated || 0, skipped: result.skipped || "" }));

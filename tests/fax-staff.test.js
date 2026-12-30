@@ -8,6 +8,9 @@ import {
   shouldApplyStaff,
   signResultsQuery,
   syncStaffKeywords,
+  buildFaxTitle,
+  titlePatch,
+  titleSuffix,
 } from "../supabase/functions/_shared/fax-staff.js";
 
 const SECRET = "test-secret";
@@ -41,6 +44,33 @@ describe("담당자 검색어", () => {
     assert.deepEqual(keywordPatch({ keyword: null }, "안재훈"), { keyword: "안재훈" });
     assert.equal(keywordPatch({ keyword: "김민수" }, "안재훈"), null);
     assert.equal(keywordPatch({ keyword: "안재훈" }, "안재훈"), null);
+  });
+});
+
+describe("문서명", () => {
+  it("대표 규칙 종류는 ERP 제안 제목을 그대로 쓴다", () => {
+    assert.equal(buildFaxTitle({ doc_kind: "자격이력", title_suggestion: "김관재 고용보험", victim_name: "김관재" }, "시흥지사", []), "김관재 고용보험");
+    assert.equal(buildFaxTitle({ doc_kind: "일용근로", title_suggestion: "김관재 일용근로노무제공내역", victim_name: "김관재" }, "시흥지사", []), "김관재 일용근로노무제공내역");
+    assert.equal(buildFaxTitle({ doc_kind: "특진요구서", title_suggestion: "권태준 COPD 특진 안산병원", victim_name: "권태준" }, "시흥지사", []), "권태준 COPD 특진 안산병원");
+  });
+
+  it("다른 지사 재해자는 이름 뒤에 지사를 붙이고 배운 표기를 쓴다", () => {
+    const title = buildFaxTitle(
+      { doc_kind: "특진", victim_name: "오만춘", victim_branch: "부평지사" },
+      "시흥지사",
+      [{ doc_kind: "특진", suffix: "난청특진 OO병원", count: 3 }],
+    );
+    assert.equal(title, "오만춘(부평지사) 난청특진 OO병원");
+  });
+
+  it("직원이 적은 문서명에서 이름과 지사와 끝 숫자를 떼어 표기를 배운다", () => {
+    assert.equal(titleSuffix("박영남 소견서(발)", "박영남"), "소견서(발)");
+    assert.equal(titleSuffix("오만춘(부평지사) 난청특진 OO병원 2", "오만춘"), "난청특진 OO병원");
+  });
+
+  it("직원이 적은 문서명은 비어 있지 않으면 바꾸지 않는다", () => {
+    assert.equal(titlePatch({ title: "박영남 소견서(발)" }, "박영남 소견서"), null);
+    assert.deepEqual(titlePatch({ title: "" }, "김관재 고용보험"), { title: "김관재 고용보험", title_auto: true });
   });
 });
 
@@ -120,5 +150,44 @@ describe("결과 동기화", () => {
     assert.deepEqual(patches, [{ id: "new", patch: { keyword: "안재훈" } }]);
     assert.equal(saved.since, "2026-12-30T08:30:00.000Z");
     assert.equal(saved.cutoff, "2026-12-30T08:00:00.000Z");
+  });
+
+  it("빈 문서명만 채우고 직원이 적은 문서명은 그대로 둔다", async () => {
+    const titles = [];
+    const patterns = [];
+    const saved = { since: "2026-12-30T08:00:00.000Z", cutoff: "2026-12-30T08:00:00.000Z" };
+    await syncStaffKeywords({
+      secret: SECRET,
+      intakeUrl: "https://erp.example/api/intake/v1/fax",
+      nowMs: () => Date.parse("2026-12-30T09:00:00Z"),
+      nowIso: () => "2026-12-30T09:00:00.000Z",
+      getCheckpoint: async () => saved,
+      saveCheckpoint: async () => {},
+      getResults: async () => ({
+        ok: true,
+        status: 200,
+        body: {
+          items: [
+            { mps_doc_id: "learn", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T08:10:00Z" },
+            { mps_doc_id: "fill", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T08:20:00Z" },
+            { mps_doc_id: "kept", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", title_suggestion: "박영남 소견서", updated_at: "2026-12-30T08:30:00Z" },
+          ],
+          next_since: "2026-12-30T08:30:00.000Z",
+        },
+      }),
+      getFax: async (id) => {
+        if (id === "learn") return { id, client_id: "c1", keyword: "김민수", title: "박영남 소견서(발)", title_auto: false, received_at: "2026-12-30T08:05:00Z" };
+        if (id === "fill") return { id, client_id: "c1", keyword: "", title: "", received_at: "2026-12-30T08:15:00Z" };
+        if (id === "kept") return { id, client_id: "c1", keyword: "김민수", title: "박영남 소견서(발)", received_at: "2026-12-30T08:16:00Z" };
+        return null;
+      },
+      getBranchName: async () => "시흥지사",
+      loadPatterns: async () => patterns,
+      savePattern: async () => {},
+      markLearned: async () => {},
+      saveKeyword: async () => {},
+      saveTitle: async (id, patch) => { titles.push({ id, patch }); },
+    });
+    assert.deepEqual(titles, [{ id: "fill", patch: { title: "박영남 소견서(발)", title_auto: true } }]);
   });
 });
