@@ -176,6 +176,21 @@ export function parseRfc822(raw) {
   };
 }
 
+export function cronAuthorized(secret, header) {
+  return Boolean(secret) && String(header || "") === String(secret);
+}
+
+export function captureAuthResult({ cronSecret, cronHeader, userId }) {
+  if (cronAuthorized(cronSecret, cronHeader)) return { ok: true, via: "cron" };
+  if (userId) return { ok: true, via: "user" };
+  return { ok: false, status: 401, error: "로그인이 필요해요" };
+}
+
+export function shouldRecordSeen({ isComwel, saved, attachmentsSaved }) {
+  if (!isComwel) return true;
+  return Boolean(saved && attachmentsSaved);
+}
+
 export function safeMailLog(event, extra = {}) {
   const allow = ["account_id", "saved", "skipped", "reason", "attachment_count"];
   const out = { event };

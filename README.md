@@ -56,7 +56,7 @@ https://www.justicecompany.co.kr/ 에서 동작하는 한 페이지 앱입니다
 ### 배포 순서
 
 1. 공정ERP에 수신 창구(`/api/intake/v1/fax`)와 `ERP_INTAKE_SECRET`을 먼저 반영합니다.
-2. MPS Supabase에 `supabase/migrations/20261230_erp_forward.sql`과 `supabase/migrations/20261230_comwel_mail.sql`을 적용합니다.
+2. MPS Supabase에 `supabase/migrations/20261230_erp_forward.sql`, `supabase/migrations/20261230_comwel_mail.sql`, `supabase/migrations/20261230_comwel_kind.sql`을 적용합니다.
 3. Edge Function `forward-fax-erp`와 `capture-comwel-mail`을 배포하고 위 환경변수를 넣습니다. 기존 `fetch-fax-mail`은 그대로 둡니다.
 4. 1분마다 `capture-comwel-mail` → `fetch-fax-mail` → `forward-fax-erp` 순으로 호출합니다. 화면의 「지금 확인」도 같은 순서입니다.
 5. MPS 화면 거래처에서 해당 지사의 **공정ERP 전송**을 켭니다.
@@ -107,6 +107,30 @@ https://www.justicecompany.co.kr/ 에서 동작하는 한 페이지 앱입니다
 6. 저장한 뒤 공단 메일 한 통을 받아, 개인 메일함과 MPS 수신함의 공단메일에 같이 보이는지 확인합니다.
 
 자동전달은 메일함 사본만 만듭니다. MPS의 POP3 수신 방식은 바꾸지 않습니다.
+
+### 매분 공단메일 확인
+
+기존 팩스 가져오기 작업과 ERP 전송 작업(`jobid` 4)은 그대로 둡니다. 아래만 추가합니다. `<ERP_FORWARD_CRON_SECRET>`은 Edge Function에 넣은 값과 같아야 합니다.
+
+```sql
+select cron.schedule(
+  'mps-capture-comwel-mail',
+  '* * * * *',
+  $cron$
+  select net.http_post(
+    url := 'https://rixdncndqihpmausfwwq.supabase.co/functions/v1/capture-comwel-mail',
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer <SUPABASE_SERVICE_ROLE_KEY>',
+      'x-erp-forward-cron', '<ERP_FORWARD_CRON_SECRET>'
+    ),
+    body := '{}'::jsonb
+  );
+  $cron$
+);
+```
+
+화면의 「지금 확인」은 로그인한 사용자로 계속 호출합니다.
 
 ## 시험
 

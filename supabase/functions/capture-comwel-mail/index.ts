@@ -1,12 +1,12 @@
 // 지사 팩스 메일함에서 comwel.or.kr 메일만 공단메일로 저장한다.
 // 기존 fetch-fax-mail 의 POP3 팩스 처리는 호출하지 않고, 메일도 지우지 않는다.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { parseRfc822, safeMailLog } from "../_shared/comwel-mail.js";
+import { captureAuthResult, parseRfc822, safeMailLog, shouldRecordSeen } from "../_shared/comwel-mail.js";
 import { pop3FetchMessages, pop3Host } from "../_shared/pop3s.js";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-background",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-background, x-erp-forward-cron",
 };
 
 function json(body: unknown, status = 200) {
@@ -20,6 +20,41 @@ function safeName(name: string) {
   return String(name || "attach.bin").replace(/[\\/:*?"<>|\r\n]/g, "_").slice(0, 180);
 }
 
+async function saveAttachments(
+  sb: ReturnType<typeof createClient>,
+  clientId: string,
+  faxId: string,
+  attachments: { filename: string; contentType: string; bytes: Uint8Array }[],
+) {
+  let n = 0;
+  for (const att of attachments) {
+    n += 1;
+    const path = `${clientId}/comwel/${faxId}/${n}-${safeName(att.filename)}`;
+    const { error: upErr } = await sb.storage.from("faxes").upload(path, att.bytes, {
+      contentType: att.contentType || "application/octet-stream",
+      upsert: true,
+    });
+    if (upErr) return false;
+    const { error: rowErr } = await sb.from("fax_attachments").insert({
+      fax_id: faxId,
+      file_name: att.filename,
+      file_path: path,
+      content_type: att.contentType,
+      size_bytes: att.bytes.length,
+    });
+    if (rowErr) return false;
+    if (n === 1) {
+      const { error: updErr } = await sb.from("faxes").update({
+        file_path: path,
+        file_name: att.filename,
+        size_bytes: att.bytes.length,
+      }).eq("id", faxId);
+      if (updErr) return false;
+    }
+  }
+  return true;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
 
@@ -28,12 +63,19 @@ Deno.serve(async (req) => {
   const anon = Deno.env.get("SUPABASE_ANON_KEY") || "";
   if (!url || !service) return json({ error: "서버 설정이 없어요" }, 500);
 
-  const auth = req.headers.get("Authorization") || "";
-  const userClient = createClient(url, anon || service, {
-    global: { headers: { Authorization: auth } },
-  });
-  const { data: userData } = await userClient.auth.getUser();
-  if (!userData?.user?.id) return json({ error: "로그인이 필요해요" }, 401);
+  const cronSecret = Deno.env.get("ERP_FORWARD_CRON_SECRET") || "";
+  const cronHeader = req.headers.get("x-erp-forward-cron") || "";
+  let userId = "";
+  if (!cronAuthorizedSafe(cronSecret, cronHeader)) {
+    const auth = req.headers.get("Authorization") || "";
+    const userClient = createClient(url, anon || service, {
+      global: { headers: { Authorization: auth } },
+    });
+    const { data: userData } = await userClient.auth.getUser();
+    userId = userData?.user?.id || "";
+  }
+  const gate = captureAuthResult({ cronSecret, cronHeader, userId });
+  if (!gate.ok) return json({ error: gate.error }, gate.status);
 
   const sb = createClient(url, service);
   const { data: accounts, error: accErr } = await sb
@@ -69,11 +111,13 @@ Deno.serve(async (req) => {
 
     for (const msg of messages) {
       const parsed = parseRfc822(msg.raw);
-      await sb.from("comwel_mail_seen").upsert({
-        account_id: String(acc.id),
-        uidl: msg.uidl,
-      });
       if (!parsed.comwel) {
+        if (shouldRecordSeen({ isComwel: false, saved: false, attachmentsSaved: false })) {
+          await sb.from("comwel_mail_seen").upsert({
+            account_id: String(acc.id),
+            uidl: msg.uidl,
+          });
+        }
         skipped += 1;
         continue;
       }
@@ -88,59 +132,67 @@ Deno.serve(async (req) => {
         .eq("client_id", acc.client_id)
         .eq("mail_uidl", msg.uidl)
         .maybeSingle();
-      if (dup?.id) {
-        skipped += 1;
-        continue;
-      }
 
-      const first = parsed.attachments[0];
-      const { data: inserted, error: insErr } = await sb.from("faxes").insert({
-        client_id: acc.client_id,
-        kind: "comwel",
-        title: parsed.subject || "(제목 없음)",
-        from_number: parsed.fromEmail || "",
-        mail_from: parsed.fromEmail || "",
-        mail_subject: parsed.subject || "",
-        mail_body: parsed.bodyText || "",
-        mail_uidl: msg.uidl,
-        file_name: first ? first.filename : null,
-        size_bytes: first ? first.bytes.length : 0,
-        source: "agent",
-        folder: "inbox",
-        received_at: receivedAt,
-      }).select("id").maybeSingle();
-      if (insErr || !inserted?.id) {
-        console.log(JSON.stringify(safeMailLog("insert_failed", { account_id: String(acc.id) })));
-        continue;
-      }
-
-      let n = 0;
-      for (const att of parsed.attachments) {
-        n += 1;
-        const path = `${acc.client_id}/comwel/${inserted.id}/${n}-${safeName(att.filename)}`;
-        const { error: upErr } = await sb.storage.from("faxes").upload(path, att.bytes, {
-          contentType: att.contentType || "application/octet-stream",
-          upsert: true,
-        });
-        if (upErr) continue;
-        await sb.from("fax_attachments").insert({
-          fax_id: inserted.id,
-          file_name: att.filename,
-          file_path: path,
-          content_type: att.contentType,
-          size_bytes: att.bytes.length,
-        });
-        if (n === 1) {
-          await sb.from("faxes").update({ file_path: path, file_name: att.filename, size_bytes: att.bytes.length }).eq("id", inserted.id);
+      let faxId = dup?.id || "";
+      let rowSaved = Boolean(faxId);
+      if (!faxId) {
+        const first = parsed.attachments[0];
+        const { data: inserted, error: insErr } = await sb.from("faxes").insert({
+          client_id: acc.client_id,
+          kind: "comwel",
+          title: parsed.subject || "(제목 없음)",
+          from_number: parsed.fromEmail || "",
+          mail_from: parsed.fromEmail || "",
+          mail_subject: parsed.subject || "",
+          mail_body: parsed.bodyText || "",
+          mail_uidl: msg.uidl,
+          file_name: first ? first.filename : null,
+          size_bytes: first ? first.bytes.length : 0,
+          source: "agent",
+          folder: "inbox",
+          received_at: receivedAt,
+        }).select("id").maybeSingle();
+        if (insErr || !inserted?.id) {
+          console.log(JSON.stringify(safeMailLog("insert_failed", { account_id: String(acc.id) })));
+          continue;
         }
+        faxId = inserted.id;
+        rowSaved = true;
       }
-      saved += 1;
-      console.log(JSON.stringify(safeMailLog("saved", {
-        account_id: String(acc.id),
-        attachment_count: parsed.attachments.length,
-      })));
+
+      const { data: existingAtt } = await sb
+        .from("fax_attachments")
+        .select("id")
+        .eq("fax_id", faxId);
+      let already = (existingAtt || []).length;
+      if (already > 0 && already < parsed.attachments.length) {
+        await sb.from("fax_attachments").delete().eq("fax_id", faxId);
+        already = 0;
+      }
+      let attachmentsSaved = parsed.attachments.length === 0 || already >= parsed.attachments.length;
+      if (!attachmentsSaved) {
+        attachmentsSaved = await saveAttachments(sb, String(acc.client_id), String(faxId), parsed.attachments);
+      }
+
+      if (shouldRecordSeen({ isComwel: true, saved: rowSaved, attachmentsSaved })) {
+        await sb.from("comwel_mail_seen").upsert({
+          account_id: String(acc.id),
+          uidl: msg.uidl,
+        });
+        saved += 1;
+        console.log(JSON.stringify(safeMailLog("saved", {
+          account_id: String(acc.id),
+          attachment_count: parsed.attachments.length,
+        })));
+      } else {
+        console.log(JSON.stringify(safeMailLog("save_incomplete", { account_id: String(acc.id), reason: "retry" })));
+      }
     }
   }
 
   return json({ ok: true, saved, skipped });
 });
+
+function cronAuthorizedSafe(secret: string, header: string) {
+  return Boolean(secret) && header === secret;
+}
