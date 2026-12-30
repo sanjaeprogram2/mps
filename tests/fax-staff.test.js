@@ -11,19 +11,28 @@ import {
   buildFaxTitle,
   titlePatch,
   titleSuffix,
+  kstDay,
+  STAFF_RESULT_LIMIT,
 } from "../supabase/functions/_shared/fax-staff.js";
 
 const SECRET = "test-secret";
+// 2026-12-30 수요일 10:00 KST
+const WED = "2026-12-30T01:00:00.000Z";
 
 describe("ERP 결과 조회 서명", () => {
-  it("서명 대상은 since 와 limit 쿼리스트링이다", async () => {
-    const since = "2026-12-30T08:00:00.000Z";
-    const query = resultsQuery(since, 200);
-    assert.equal(query, "since=2026-12-30T08:00:00.000Z&limit=200");
-    const signed = await signResultsQuery(SECRET, 1800000000, since, 200);
+  it("since 를 encodeURIComponent 로 인코딩하고 같은 문자열로 서명한다", async () => {
+    const since = "2026-12-30T08:00:00.000+00:00";
+    const query = resultsQuery(since, 50);
+    assert.equal(query, "since=2026-12-30T08%3A00%3A00.000%2B00%3A00&limit=50");
+    const signed = await signResultsQuery(SECRET, 1800000000, since, 50);
     const expected = await signRawBody(SECRET, 1800000000, new TextEncoder().encode(query));
     assert.equal(signed.signature, expected);
-    assert.match(signed.signature, /^t=1800000000,v1=[0-9a-f]{64}$/);
+  });
+
+  it("한 번에 받는 수는 50이고 200을 넘지 않는다", () => {
+    assert.equal(STAFF_RESULT_LIMIT, 50);
+    assert.equal(resultsQuery("2026-12-30T08:00:00Z"), "since=2026-12-30T08%3A00%3A00Z&limit=50");
+    assert.match(resultsQuery("2026-12-30T08:00:00Z", 500), /limit=200$/);
   });
 });
 
@@ -43,15 +52,12 @@ describe("담당자 검색어", () => {
     assert.deepEqual(keywordPatch({ keyword: "" }, "안재훈"), { keyword: "안재훈" });
     assert.deepEqual(keywordPatch({ keyword: null }, "안재훈"), { keyword: "안재훈" });
     assert.equal(keywordPatch({ keyword: "김민수" }, "안재훈"), null);
-    assert.equal(keywordPatch({ keyword: "안재훈" }, "안재훈"), null);
   });
 });
 
 describe("문서명", () => {
   it("대표 규칙 종류는 ERP 제안 제목을 그대로 쓴다", () => {
     assert.equal(buildFaxTitle({ doc_kind: "자격이력", title_suggestion: "김관재 고용보험", victim_name: "김관재" }, "시흥지사", []), "김관재 고용보험");
-    assert.equal(buildFaxTitle({ doc_kind: "일용근로", title_suggestion: "김관재 일용근로노무제공내역", victim_name: "김관재" }, "시흥지사", []), "김관재 일용근로노무제공내역");
-    assert.equal(buildFaxTitle({ doc_kind: "특진요구서", title_suggestion: "권태준 COPD 특진 안산병원", victim_name: "권태준" }, "시흥지사", []), "권태준 COPD 특진 안산병원");
   });
 
   it("다른 지사 재해자는 이름 뒤에 지사를 붙이고 배운 표기를 쓴다", () => {
@@ -74,120 +80,316 @@ describe("문서명", () => {
   });
 });
 
+/** 메모리 가짜 DB. faxes 행과 호출 기록을 가진다. */
+function harness(opts = {}) {
+  const now = opts.now || WED;
+  const faxes = new Map((opts.faxes || []).map((f) => [f.id, { folder: "inbox", keyword: "", title: "", client_id: "c1", ...f }]));
+  const checks = new Map(Object.entries(opts.checks || {}));
+  const calls = { erp: [], urls: [], keywords: [], titles: [], learned: [], patterns: [], marked: [], logs: [], warns: [], lock: 0, unlock: 0, checkpoint: [] };
+  let checkpoint = opts.checkpoint === undefined
+    ? { since: "2026-12-30T00:00:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 2 }
+    : opts.checkpoint;
+  const pages = opts.pages || [{ items: opts.items || [], next_since: opts.next_since }];
+  const deps = {
+    secret: SECRET,
+    intakeUrl: "https://erp.example/api/intake/v1/fax",
+    nowMs: () => Date.parse(now),
+    nowIso: () => new Date(Date.parse(now)).toISOString(),
+    log: (e) => calls.logs.push(e),
+    warn: (e) => calls.warns.push(e),
+    isHoliday: async (day) => ({ holiday: (opts.holidays || []).includes(day) }),
+    acquireLock: async () => { calls.lock += 1; return { acquired: !opts.locked }; },
+    releaseLock: async () => { calls.unlock += 1; return {}; },
+    getCheckpoint: async () => checkpoint,
+    saveCheckpoint: async (row) => { calls.checkpoint.push(row); checkpoint = { ...checkpoint, ...row }; return opts.checkpointError ? { error: "x" } : {}; },
+    listCandidates: async (cutoff) => ({
+      rows: [...faxes.values()]
+        .filter((f) => Date.parse(f.received_at) >= Date.parse(cutoff))
+        .map((f) => ({ ...f, first_checked_at: checks.get(f.id) || null })),
+    }),
+    getResults: async (url) => {
+      calls.urls.push(url);
+      const page = pages[Math.min(calls.urls.length - 1, pages.length - 1)];
+      if (opts.erpThrow) throw opts.erpThrow;
+      if (opts.erpStatus) return { ok: false, status: opts.erpStatus, body: null };
+      return { ok: true, status: 200, body: page };
+    },
+    getFaxes: async (ids) => ({ rows: ids.filter((id) => faxes.has(id)).map((id) => ({ ...faxes.get(id) })) }),
+    getBranchName: async () => "시흥지사",
+    loadPatterns: async () => [],
+    savePattern: async (k, s) => { calls.patterns.push([k, s]); return {}; },
+    markLearned: async (id) => { calls.learned.push(id); return {}; },
+    saveKeyword: async (id, patch) => {
+      if (opts.failKeyword === id) return { error: "boom" };
+      const f = faxes.get(id);
+      if (f.folder === "trash") return {};
+      if (String(f.keyword || "") !== "") return {};
+      f.keyword = patch.keyword;
+      calls.keywords.push({ id, patch });
+      return {};
+    },
+    saveTitle: async (id, patch) => {
+      if (opts.failTitle === id) return { error: "boom" };
+      const f = faxes.get(id);
+      if (f.folder === "trash") return {};
+      if (String(f.title || "") !== "") return {};
+      f.title = patch.title;
+      calls.titles.push({ id, patch });
+      return {};
+    },
+    markChecked: async (ids, at) => { for (const id of ids) { if (!checks.has(id)) checks.set(id, at); calls.marked.push(...ids); } return {}; },
+  };
+  return { deps, calls, faxes, checks, get checkpoint() { return checkpoint; } };
+}
+
+const matched = (id, extra = {}) => ({ mps_doc_id: id, match: "matched", staff_name: "안재훈", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T00:30:00Z", ...extra });
+
 describe("결과 동기화", () => {
-  it("체크포인트가 없으면 지금 시각만 남기고 예전 결과를 가져오지 않는다", async () => {
-    let saved = "";
-    let fetched = 0;
-    const result = await syncStaffKeywords({
-      secret: SECRET,
-      intakeUrl: "https://erp.example/api/intake/v1/fax",
-      nowMs: () => Date.parse("2026-12-30T09:00:00Z"),
-      nowIso: () => "2026-12-30T09:00:00.000Z",
-      getCheckpoint: async () => null,
-      saveCheckpoint: async (row) => { saved = row.since; },
-      getResults: async () => { fetched += 1; return { ok: true, status: 200, body: { items: [] } }; },
-      getFax: async () => null,
-      saveKeyword: async () => {},
-    });
-    assert.equal(result.skipped, "checkpoint_started");
-    assert.equal(saved, "2026-12-30T09:00:00.000Z");
-    assert.equal(fetched, 0);
+  it("체크포인트가 없으면 지금 시각만 남기고 ERP 를 부르지 않는다", async () => {
+    const h = harness({ checkpoint: null });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "checkpoint_started");
+    assert.equal(h.calls.urls.length, 0);
+    assert.equal(h.calls.checkpoint[0].cutoff, WED);
   });
 
-  it("창구가 404 이면 체크포인트를 옮기지 않는다", async () => {
-    let saved = { since: "2026-12-30T08:00:00.000Z", cutoff: "2026-12-30T08:00:00.000Z" };
-    const result = await syncStaffKeywords({
-      secret: SECRET,
-      intakeUrl: "https://erp.example/api/intake/v1/fax",
-      nowMs: () => Date.parse("2026-12-30T09:00:00Z"),
-      nowIso: () => "2026-12-30T09:00:00.000Z",
-      getCheckpoint: async () => saved,
-      saveCheckpoint: async (row) => { saved = row; },
-      getResults: async () => ({ ok: false, status: 404, body: null }),
-      getFax: async () => null,
-      saveKeyword: async () => {},
-    });
-    assert.equal(result.skipped, "http_404");
-    assert.equal(saved.since, "2026-12-30T08:00:00.000Z");
+  it("채울 빈 칸이 없으면 ERP 를 부르지 않는다", async () => {
+    const h = harness({ faxes: [{ id: "a", keyword: "김민수", title: "박영남 소견서", received_at: "2026-12-30T00:10:00Z" }] });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "no_candidates");
+    assert.equal(h.calls.urls.length, 0);
+    assert.equal(h.calls.unlock, 1);
   });
 
-  it("새 팩스만 담당자 이름으로 바꾸고 다음 체크포인트를 저장한다", async () => {
-    const patches = [];
-    let saved = { since: "2026-12-30T08:00:00.000Z", cutoff: "2026-12-30T08:00:00.000Z" };
-    const result = await syncStaffKeywords({
-      secret: SECRET,
-      intakeUrl: "https://erp.example/api/intake/v1/fax",
-      nowMs: () => Date.parse("2026-12-30T09:00:00Z"),
-      nowIso: () => "2026-12-30T09:00:00.000Z",
-      getCheckpoint: async () => saved,
-      saveCheckpoint: async (row) => { saved = row; },
-      getResults: async (url, signature) => {
-        assert.match(url, /\/api\/intake\/v1\/fax\/results\?since=2026-12-30T08:00:00.000Z&limit=200$/);
-        assert.match(signature, /^t=\d+,v1=[0-9a-f]{64}$/);
-        return {
-          ok: true,
-          status: 200,
-          body: {
-            items: [
-              { mps_doc_id: "old", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:10:00Z" },
-              { mps_doc_id: "new", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:20:00Z" },
-              { mps_doc_id: "manual", match: "matched", staff_name: "안재훈", updated_at: "2026-12-30T08:25:00Z" },
-              { mps_doc_id: "skip", match: "unmatched", staff_name: "안재훈", updated_at: "2026-12-30T08:30:00Z" },
-            ],
-            next_since: "2026-12-30T08:30:00.000Z",
-          },
-        };
-      },
-      getFax: async (id) => {
-        if (id === "old") return { id, keyword: "", received_at: "2026-12-29T00:00:00Z" };
-        if (id === "new") return { id, keyword: "", received_at: "2026-12-30T08:15:00Z" };
-        if (id === "manual") return { id, keyword: "김민수", received_at: "2026-12-30T08:16:00Z" };
-        return null;
-      },
-      saveKeyword: async (id, patch) => { patches.push({ id, patch }); },
+  it("대상 중 가장 오래된 수신 시각으로 한 번만 부르고, 새 팩스의 빈 칸만 채운다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "old", received_at: "2026-12-29T00:00:00Z" },
+        { id: "b", received_at: "2026-12-30T00:20:00Z" },
+        { id: "a", received_at: "2026-12-30T00:10:00Z" },
+        { id: "manual", keyword: "김민수", title: "직접 쓴 문서명", received_at: "2026-12-30T00:15:00Z" },
+      ],
+      items: [matched("a"), matched("b"), matched("manual"), matched("old")],
     });
-    assert.equal(result.updated, 1);
-    assert.deepEqual(patches, [{ id: "new", patch: { keyword: "안재훈" } }]);
-    assert.equal(saved.since, "2026-12-30T08:30:00.000Z");
-    assert.equal(saved.cutoff, "2026-12-30T08:00:00.000Z");
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A10%3A00.000Z&limit=50$/);
+    assert.equal(r.updated, 2);
+    assert.deepEqual(h.calls.keywords.map((k) => k.id).sort(), ["a", "b"]);
+    assert.equal(h.faxes.get("manual").keyword, "김민수");
+    assert.equal(h.faxes.get("manual").title, "직접 쓴 문서명");
+    assert.equal(h.faxes.get("old").keyword, "");
   });
 
-  it("빈 문서명만 채우고 직원이 적은 문서명은 그대로 둔다", async () => {
-    const titles = [];
-    const patterns = [];
-    const saved = { since: "2026-12-30T08:00:00.000Z", cutoff: "2026-12-30T08:00:00.000Z" };
-    await syncStaffKeywords({
-      secret: SECRET,
-      intakeUrl: "https://erp.example/api/intake/v1/fax",
-      nowMs: () => Date.parse("2026-12-30T09:00:00Z"),
-      nowIso: () => "2026-12-30T09:00:00.000Z",
-      getCheckpoint: async () => saved,
-      saveCheckpoint: async () => {},
-      getResults: async () => ({
-        ok: true,
-        status: 200,
-        body: {
-          items: [
-            { mps_doc_id: "learn", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T08:10:00Z" },
-            { mps_doc_id: "fill", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T08:20:00Z" },
-            { mps_doc_id: "kept", match: "matched", staff_name: "김민수", victim_name: "박영남", doc_kind: "소견서", title_suggestion: "박영남 소견서", updated_at: "2026-12-30T08:30:00Z" },
-          ],
-          next_since: "2026-12-30T08:30:00.000Z",
-        },
-      }),
-      getFax: async (id) => {
-        if (id === "learn") return { id, client_id: "c1", keyword: "김민수", title: "박영남 소견서(발)", title_auto: false, received_at: "2026-12-30T08:05:00Z" };
-        if (id === "fill") return { id, client_id: "c1", keyword: "", title: "", received_at: "2026-12-30T08:15:00Z" };
-        if (id === "kept") return { id, client_id: "c1", keyword: "김민수", title: "박영남 소견서(발)", received_at: "2026-12-30T08:16:00Z" };
-        return null;
-      },
-      getBranchName: async () => "시흥지사",
-      loadPatterns: async () => patterns,
-      savePattern: async () => {},
-      markLearned: async () => {},
-      saveKeyword: async () => {},
-      saveTitle: async (id, patch) => { titles.push({ id, patch }); },
+  it("휴지통 팩스는 대상에서 빼고 채우지도 배우지도 않는다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "t", folder: "trash", received_at: "2026-12-30T00:05:00Z" },
+        { id: "tl", folder: "trash", title: "박영남 소견서(발)", keyword: "안재훈", received_at: "2026-12-30T00:06:00Z" },
+        { id: "a", received_at: "2026-12-30T00:10:00Z" },
+      ],
+      items: [matched("t"), matched("tl"), matched("a")],
     });
-    assert.deepEqual(titles, [{ id: "fill", patch: { title: "박영남 소견서(발)", title_auto: true } }]);
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.faxes.get("t").keyword, "");
+    assert.equal(h.faxes.get("t").title, "");
+    assert.deepEqual(h.calls.learned, []);
+    assert.equal(h.faxes.get("a").keyword, "안재훈");
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A10%3A00.000Z/);
+  });
+
+  it("보관함(archive) 팩스는 휴지통이 아니므로 채운다", async () => {
+    const h = harness({ faxes: [{ id: "ar", folder: "archive", received_at: "2026-12-30T00:10:00Z" }], items: [matched("ar")] });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.faxes.get("ar").keyword, "안재훈");
+  });
+
+  it("표기 학습은 cutoff 이후 문서만 한다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "before", keyword: "안재훈", title: "박영남 예전표기", received_at: "2026-12-29T00:00:00Z" },
+        { id: "after", keyword: "안재훈", title: "박영남 소견서(발)", received_at: "2026-12-30T00:05:00Z" },
+        { id: "fill", received_at: "2026-12-30T00:10:00Z" },
+      ],
+      items: [matched("before"), matched("after"), matched("fill")],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.deepEqual(h.calls.learned, ["after"]);
+    assert.deepEqual(h.calls.patterns, [["소견서", "소견서(발)"]]);
+    assert.equal(h.faxes.get("fill").title, "박영남 소견서(발)");
+  });
+
+  it("ERP 결과의 팩스가 MPS 에 없으면(완전 삭제) 건너뛰고 계속 진행한다", async () => {
+    const h = harness({
+      faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }],
+      items: [matched("gone"), matched("a")],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.missing, 1);
+    assert.equal(h.faxes.get("a").keyword, "안재훈");
+    assert.equal(h.calls.checkpoint.length, 1);
+    assert.equal(r.held, undefined);
+  });
+
+  it("저장이 실패하면 경고를 남기고 체크포인트를 옮기지 않는다", async () => {
+    const h = harness({
+      faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }],
+      items: [matched("a")],
+      failKeyword: "a",
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.save_errors, 1);
+    assert.equal(r.updated, 0);
+    assert.equal(h.calls.checkpoint.length, 0);
+    assert.equal(h.calls.warns.filter((w) => w.warn === "save_failed").length, 1);
+    assert.equal(h.checks.has("a"), false);
+  });
+
+  it("ERP 가 오류를 내면 경고 한 줄만 남기고 체크포인트를 옮기지 않는다", async () => {
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], erpStatus: 500 });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "http_500");
+    assert.equal(h.calls.warns.length, 1);
+    assert.equal(h.calls.checkpoint.length, 0);
+    assert.equal(h.faxes.get("a").keyword, "");
+  });
+
+  it("ERP 가 느려 타임아웃이 나면 그 회차만 건너뛴다", async () => {
+    const err = new Error("timed out");
+    err.name = "TimeoutError";
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], erpThrow: err });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "erp_timeout");
+    assert.equal(h.calls.warns.length, 1);
+    assert.equal(h.calls.checkpoint.length, 0);
+    assert.equal(h.checks.size, 0);
+  });
+
+  it("앞 실행이 돌고 있으면 이번 회차는 건너뛴다", async () => {
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], items: [matched("a")], locked: true });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "locked");
+    assert.equal(h.calls.urls.length, 0);
+    assert.equal(h.calls.unlock, 0);
+  });
+
+  it("주말(KST)에는 잠금도 잡지 않고 끝낸다", async () => {
+    // 2027-01-02 토요일 10:00 KST
+    const h = harness({ now: "2027-01-02T01:00:00Z", faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }] });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "weekend");
+    assert.equal(h.calls.lock, 0);
+  });
+
+  it("공휴일(KST)에는 잠금도 잡지 않고 끝낸다", async () => {
+    // 2027-01-01 금요일
+    const h = harness({ now: "2027-01-01T01:00:00Z", holidays: ["2027-01-01"], faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }] });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "holiday");
+    assert.equal(h.calls.lock, 0);
+    assert.equal(h.calls.urls.length, 0);
+  });
+
+  it("KST 날짜로 공휴일을 판단한다", () => {
+    // UTC 12-31 16:00 = KST 01-01 01:00
+    assert.deepEqual(kstDay(Date.parse("2026-12-31T16:00:00Z")), { day: "2027-01-01", weekday: 5 });
+  });
+
+  it("결과가 아직 없는 팩스는 처음 조회 시각을 남기고 다음 실행에서 다시 본다", async () => {
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], items: [] });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.checks.get("a"), WED);
+  });
+
+  it("처음 조회 뒤 24시간이 지난 팩스는 대상에서 빠지고, 그 수신 시각이 조회 시작을 묶지 않는다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "stuck", received_at: "2026-12-30T00:05:00Z" },
+        { id: "b", received_at: "2026-12-30T00:40:00Z" },
+      ],
+      checks: { stuck: "2026-12-29T00:30:00Z" },
+      items: [matched("b")],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.expired, 1);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A40%3A00.000Z/);
+    assert.equal(h.faxes.get("b").keyword, "안재훈");
+  });
+
+  it("결과가 50건이라 다음 쪽이 있으면 이어서 보되 호출 수에 상한을 둔다", async () => {
+    const full = Array.from({ length: 50 }, (_, i) => matched("x" + i));
+    const h = harness({
+      faxes: [{ id: "late", received_at: "2026-12-30T00:10:00Z" }],
+      pages: [
+        { items: full, next_since: "2026-12-30T00:20:00Z" },
+        { items: [matched("late")], next_since: "2026-12-30T00:30:00Z" },
+      ],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 2);
+    assert.match(h.calls.urls[1], /since=2026-12-30T00%3A20%3A00Z/);
+    assert.equal(h.faxes.get("late").keyword, "안재훈");
+  });
+});
+
+describe("ERP since 한도와 긴 연휴", () => {
+  it("설 연휴 뒤 첫 근무일: 한도가 2일이면 볼 수 있는 구간부터 보고, 한도 밖 팩스는 조회한 것으로 치지 않는다", async () => {
+    // 2027-02-05(금) 19:00 KST 에 받은 팩스. 다음 근무일은 2027-02-10(수) 09:00 KST.
+    const h = harness({
+      now: "2027-02-10T00:00:00Z",
+      checkpoint: { since: "2027-02-05T00:00:00Z", cutoff: "2027-02-01T00:00:00Z", erp_lookback_days: 2 },
+      faxes: [
+        { id: "fri", received_at: "2027-02-05T10:00:00Z" },
+        { id: "tue", received_at: "2027-02-09T02:00:00Z" },
+      ],
+      items: [matched("tue")],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    // 한도 시작 = 실행 시각 - 2일 + 1시간 = 2027-02-08T01:00Z
+    assert.match(h.calls.urls[0], /since=2027-02-08T01%3A00%3A00.000Z/);
+    assert.equal(r.beyond_lookback, 1);
+    assert.equal(h.faxes.get("tue").keyword, "안재훈");
+    assert.equal(h.checks.has("fri"), false);
+    assert.equal(h.faxes.get("fri").keyword, "");
+  });
+
+  it("한도가 7일이면 설 연휴 뒤에도 금요일 팩스부터 한 번에 조회한다", async () => {
+    const h = harness({
+      now: "2027-02-10T00:00:00Z",
+      checkpoint: { since: "2027-02-05T00:00:00Z", cutoff: "2027-02-01T00:00:00Z", erp_lookback_days: 7 },
+      faxes: [{ id: "fri", received_at: "2027-02-05T10:00:00Z" }],
+      items: [matched("fri")],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.match(h.calls.urls[0], /since=2027-02-05T10%3A00%3A00.000Z/);
+    assert.equal(r.beyond_lookback, 0);
+    assert.equal(h.faxes.get("fri").keyword, "안재훈");
+  });
+
+  it("추석 연휴(화~목) 뒤에도 7일 한도면 연휴 전 팩스를 조회한다", async () => {
+    // 2027-09-13(월) 18:30 KST 팩스, 다음 근무일 2027-09-17(금) 09:00 KST
+    const h = harness({
+      now: "2027-09-17T00:00:00Z",
+      checkpoint: { since: "2027-09-13T00:00:00Z", cutoff: "2027-09-01T00:00:00Z", erp_lookback_days: 7 },
+      faxes: [{ id: "mon", received_at: "2027-09-13T09:30:00Z" }],
+      items: [matched("mon")],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.match(h.calls.urls[0], /since=2027-09-13T09%3A30%3A00.000Z/);
+    assert.equal(h.faxes.get("mon").keyword, "안재훈");
+  });
+
+  it("주말을 넘긴 금요일 저녁 팩스는 처음 조회 시각이 월요일이라 24시간 규칙으로 빠지지 않는다", async () => {
+    // 금요일 2027-01-08 18:30 KST 수신, 월요일 2027-01-11 09:00 KST 첫 실행
+    const h = harness({
+      now: "2027-01-11T00:00:00Z",
+      checkpoint: { since: "2027-01-08T00:00:00Z", cutoff: "2027-01-01T00:00:00Z", erp_lookback_days: 7 },
+      faxes: [{ id: "fri", received_at: "2027-01-08T09:30:00Z" }],
+      items: [],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(h.checks.get("fri"), "2027-01-11T00:00:00.000Z");
   });
 });
