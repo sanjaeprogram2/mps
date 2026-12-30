@@ -35,8 +35,11 @@ export function isComwelHeaderBlock(headerText) {
 }
 
 export const CAPTURE_HEADER_LIMIT = 12;
+export const CAPTURE_NEWEST_HEADER_LIMIT = 8;
+export const CAPTURE_NEWEST_HEADER_TOTAL = 40;
 export const CAPTURE_FULL_LIMIT = 2;
 export const CAPTURE_WALL_MS = 12000;
+export const CAPTURE_BACKLOG_RESERVE_MS = 2500;
 
 export function pickRoundRobinAccount(accounts, nowMs = Date.now()) {
   const list = (accounts || []).filter((a) => a && a.id != null);
@@ -45,14 +48,44 @@ export function pickRoundRobinAccount(accounts, nowMs = Date.now()) {
   return list[idx];
 }
 
-export function planHeaderBatch(uidlRows, knownUidls, limit = CAPTURE_HEADER_LIMIT) {
+export function rotateAccounts(accounts, nowMs = Date.now()) {
+  const list = (accounts || []).filter((a) => a && a.id != null);
+  if (!list.length) return [];
+  const idx = Math.floor(nowMs / 60000) % list.length;
+  return list.slice(idx).concat(list.slice(0, idx));
+}
+
+function unseenUidlRows(uidlRows, knownUidls) {
   const known = knownUidls instanceof Set ? knownUidls : new Set(knownUidls || []);
   const pending = [];
   for (const row of uidlRows || []) {
     if (!row || !row.uidl || known.has(row.uidl)) continue;
     pending.push(row);
   }
-  return pending.slice(0, Math.max(0, limit));
+  return pending;
+}
+
+export function planHeaderBatch(uidlRows, knownUidls, limit = CAPTURE_HEADER_LIMIT) {
+  return unseenUidlRows(uidlRows, knownUidls).slice(0, Math.max(0, limit));
+}
+
+export function planNewestBatch(uidlRows, knownUidls, limit = CAPTURE_NEWEST_HEADER_LIMIT) {
+  const pending = unseenUidlRows(uidlRows, knownUidls);
+  const n = Math.max(0, limit);
+  if (!n) return [];
+  return pending.slice(Math.max(0, pending.length - n)).reverse();
+}
+
+export function shouldRunBacklog({
+  startedAt,
+  nowMs = Date.now(),
+  wallMs = CAPTURE_WALL_MS,
+  reserveMs = CAPTURE_BACKLOG_RESERVE_MS,
+  fullFetched = 0,
+  fullLimit = CAPTURE_FULL_LIMIT,
+} = {}) {
+  if (fullFetched >= fullLimit) return false;
+  return wallMs - (nowMs - startedAt) >= reserveMs;
 }
 
 export function shouldStopCapture({ startedAt, nowMs = Date.now(), wallMs = CAPTURE_WALL_MS, fullFetched = 0, fullLimit = CAPTURE_FULL_LIMIT }) {
