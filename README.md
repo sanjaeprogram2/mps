@@ -140,6 +140,34 @@ select cron.schedule(
 
 인덱스는 `supabase/migrations/20261230_fax_list_indexes.sql` 입니다. 화면을 올린 뒤 이 SQL을 적용해야 목록 조회가 인덱스를 탑니다.
 
+## 새 팩스 검색어에 담당자 이름
+
+ERP 매칭 결과를 5분마다 읽어, 배포 이후 들어온 팩스만 `faxes.keyword`를 담당자 이름으로 바꿉니다. 예전 팩스는 바꾸지 않습니다. 기존 검색어가 있으면 `keyword_prev`에 남깁니다. ERP 창구가 없거나 실패하면 이번만 건너뛰고, 팩스 수집과 ERP 전송은 그대로 둡니다.
+
+함수 이름: `sync-fax-staff`
+
+환경변수는 기존과 같습니다. `ERP_INTAKE_URL`, `ERP_INTAKE_SECRET`, `ERP_FORWARD_CRON_SECRET`.
+
+먼저 `supabase/migrations/20261230_fax_staff_keyword.sql`을 적용한 뒤 함수를 배포합니다. 스케줄 예:
+
+```sql
+select cron.schedule(
+  'mps-sync-fax-staff',
+  '*/5 * * * *',
+  $cron$
+  select net.http_post(
+    url := 'https://rixdncndqihpmausfwwq.supabase.co/functions/v1/sync-fax-staff',
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer <SUPABASE_SERVICE_ROLE_KEY>',
+      'x-erp-forward-cron', '<ERP_FORWARD_CRON_SECRET>'
+    ),
+    body := '{}'::jsonb
+  );
+  $cron$
+);
+```
+
 ## 시험
 
 ```bash
