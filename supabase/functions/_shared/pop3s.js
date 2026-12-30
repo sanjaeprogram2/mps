@@ -1,4 +1,5 @@
 /** POP3S 읽기. 메일을 지우지 않는다. 공단메일이 아니면 헤더만 본다. */
+import { planHeaderBatch, planNewestBatch } from "./comwel-mail.js";
 
 function createReader(conn) {
   const reader = conn.readable.getReader();
@@ -59,6 +60,7 @@ export async function pop3ScanMailbox({
   headerLimit = 12,
   fullLimit = 2,
   deadlineMs = Date.now() + 12000,
+  order = "oldest",
   isComwelHeaders,
 }) {
   const conn = await Deno.connectTls({ hostname: host, port });
@@ -79,16 +81,20 @@ export async function pop3ScanMailbox({
     await cmd("USER " + username);
     await cmd("PASS " + password);
     const uidlText = await cmd("UIDL", true);
-    const known = new Set(knownUidls);
-    const pending = [];
+    const uidlRows = [];
     for (const line of uidlText.split(/\r?\n/)) {
       const m = line.trim().match(/^(\d+)\s+(\S+)/);
-      if (!m || known.has(m[2])) continue;
-      pending.push({ num: m[1], uidl: m[2] });
+      if (!m) continue;
+      uidlRows.push({ num: m[1], uidl: m[2] });
     }
-    const batch = pending.slice(0, Math.max(0, headerLimit));
+    const known = knownUidls instanceof Set ? knownUidls : new Set(knownUidls);
+    const pendingCount = uidlRows.filter((row) => !known.has(row.uidl)).length;
+    const batch = order === "newest"
+      ? planNewestBatch(uidlRows, known, headerLimit)
+      : planHeaderBatch(uidlRows, known, headerLimit);
     const items = [];
     let fullFetched = 0;
+    let headersChecked = 0;
     let stoppedEarly = false;
     for (const row of batch) {
       if (Date.now() >= deadlineMs) {
@@ -96,6 +102,7 @@ export async function pop3ScanMailbox({
         break;
       }
       const headers = await cmd("TOP " + row.num + " 0", true);
+      headersChecked += 1;
       const comwel = isComwelHeaders ? isComwelHeaders(headers) : false;
       if (!comwel) {
         items.push({ uidl: row.uidl, headers, raw: "", comwel: false });
@@ -103,14 +110,14 @@ export async function pop3ScanMailbox({
       }
       if (fullFetched >= fullLimit || Date.now() >= deadlineMs) {
         stoppedEarly = true;
-        break;
+        continue;
       }
       const raw = await cmd("RETR " + row.num, true);
       fullFetched += 1;
       items.push({ uidl: row.uidl, headers, raw, comwel: true });
     }
     try { await cmd("QUIT"); } catch (_) {}
-    return { items, pending: pending.length, stoppedEarly, fullFetched };
+    return { items, pending: pendingCount, stoppedEarly, fullFetched, headersChecked };
   } finally {
     try { io.reader.releaseLock(); } catch (_) {}
     try { writer.releaseLock(); } catch (_) {}

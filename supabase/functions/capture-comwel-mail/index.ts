@@ -4,13 +4,17 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   CAPTURE_FULL_LIMIT,
   CAPTURE_HEADER_LIMIT,
+  CAPTURE_NEWEST_HEADER_LIMIT,
+  CAPTURE_NEWEST_HEADER_TOTAL,
   CAPTURE_WALL_MS,
   captureAuthResult,
   isComwelHeaderBlock,
   parseRfc822,
   pickRoundRobinAccount,
+  rotateAccounts,
   safeMailLog,
   shouldRecordSeen,
+  shouldRunBacklog,
 } from "../_shared/comwel-mail.js";
 import { pop3Host, pop3ScanMailbox } from "../_shared/pop3s.js";
 
@@ -100,47 +104,39 @@ Deno.serve(async (req) => {
   let saved = 0;
   let skipped = 0;
   const startedAt = Date.now();
+  const deadlineMs = startedAt + CAPTURE_WALL_MS;
   const usable = (accounts || []).filter((a: { username?: string; password?: string; client_id?: string }) => a?.username && a?.password && a?.client_id);
   usable.sort((a: { id: string }, b: { id: string }) => String(a.id).localeCompare(String(b.id)));
-  const acc = pickRoundRobinAccount(usable, startedAt);
-  if (!acc) return json({ ok: true, saved, skipped, mailbox: null });
+  if (!usable.length) return json({ ok: true, saved, skipped, mailboxes: 0 });
 
-  const known: string[] = [];
-  for (let from = 0; from < 20000; from += 1000) {
-    const { data: seenRows } = await sb
-      .from("comwel_mail_seen")
-      .select("uidl")
-      .eq("account_id", String(acc.id))
-      .range(from, from + 999);
-    for (const row of seenRows || []) known.push(row.uidl);
-    if (!seenRows || seenRows.length < 1000) break;
+  const knownByAccount = new Map<string, Set<string>>();
+  async function knownUidls(accountId: string) {
+    const cached = knownByAccount.get(accountId);
+    if (cached) return cached;
+    const known = new Set<string>();
+    for (let from = 0; from < 20000; from += 1000) {
+      const { data: seenRows } = await sb
+        .from("comwel_mail_seen")
+        .select("uidl")
+        .eq("account_id", accountId)
+        .range(from, from + 999);
+      for (const row of seenRows || []) known.add(row.uidl);
+      if (!seenRows || seenRows.length < 1000) break;
+    }
+    knownByAccount.set(accountId, known);
+    return known;
   }
 
-  let scan: { items: { uidl: string; raw: string; comwel: boolean }[]; pending: number; stoppedEarly: boolean };
-  try {
-    scan = await pop3ScanMailbox({
-      host: pop3Host(acc.host),
-      username: acc.username,
-      password: acc.password,
-      knownUidls: known,
-      headerLimit: CAPTURE_HEADER_LIMIT,
-      fullLimit: CAPTURE_FULL_LIMIT,
-      deadlineMs: startedAt + CAPTURE_WALL_MS,
-      isComwelHeaders: isComwelHeaderBlock,
-    });
-  } catch (_) {
-    console.log(JSON.stringify(safeMailLog("pop3_failed", { account_id: String(acc.id), reason: "connect" })));
-    return json({ ok: true, saved, skipped, mailbox: String(acc.id), error: "pop3" });
-  }
-
-  for (const msg of scan.items) {
-      if (Date.now() - startedAt >= CAPTURE_WALL_MS) break;
+  async function processItems(acc: { id: string; client_id: string }, items: { uidl: string; raw: string; comwel: boolean }[], known: Set<string>) {
+    for (const msg of items) {
+      if (Date.now() >= deadlineMs) break;
       if (!msg.comwel) {
         if (shouldRecordSeen({ isComwel: false, saved: false, attachmentsSaved: false })) {
           await sb.from("comwel_mail_seen").upsert({
             account_id: String(acc.id),
             uidl: msg.uidl,
           });
+          known.add(msg.uidl);
         }
         skipped += 1;
         continue;
@@ -208,6 +204,7 @@ Deno.serve(async (req) => {
           account_id: String(acc.id),
           uidl: msg.uidl,
         });
+        known.add(msg.uidl);
         saved += 1;
         console.log(JSON.stringify(safeMailLog("saved", {
           account_id: String(acc.id),
@@ -216,15 +213,86 @@ Deno.serve(async (req) => {
       } else {
         console.log(JSON.stringify(safeMailLog("save_incomplete", { account_id: String(acc.id), reason: "retry" })));
       }
+    }
+  }
+
+  let fullFetched = 0;
+  let headersChecked = 0;
+  let pending = 0;
+  let stoppedEarly = false;
+  let scanned = 0;
+
+  const newestOrder = rotateAccounts(usable, startedAt);
+  for (let i = 0; i < newestOrder.length; i++) {
+    const acc = newestOrder[i];
+    if (Date.now() >= deadlineMs) {
+      stoppedEarly = true;
+      break;
+    }
+    const budgetLeft = CAPTURE_NEWEST_HEADER_TOTAL - headersChecked;
+    const boxesLeft = newestOrder.length - i;
+    const headerLimit = Math.min(CAPTURE_NEWEST_HEADER_LIMIT, Math.max(1, Math.floor(budgetLeft / boxesLeft)));
+    if (budgetLeft <= 0) {
+      stoppedEarly = true;
+      break;
+    }
+    const known = await knownUidls(String(acc.id));
+    try {
+      const scan = await pop3ScanMailbox({
+        host: pop3Host(acc.host),
+        username: acc.username,
+        password: acc.password,
+        knownUidls: known,
+        headerLimit,
+        fullLimit: Math.max(0, CAPTURE_FULL_LIMIT - fullFetched),
+        deadlineMs,
+        order: "newest",
+        isComwelHeaders: isComwelHeaderBlock,
+      });
+      scanned += 1;
+      pending += scan.pending;
+      fullFetched += scan.fullFetched;
+      headersChecked += scan.headersChecked;
+      if (scan.stoppedEarly) stoppedEarly = true;
+      await processItems(acc, scan.items, known);
+    } catch (_) {
+      console.log(JSON.stringify(safeMailLog("pop3_failed", { account_id: String(acc.id), reason: "connect" })));
+    }
+  }
+
+  if (shouldRunBacklog({ startedAt, nowMs: Date.now(), fullFetched })) {
+    const acc = pickRoundRobinAccount(usable, startedAt);
+    if (acc) {
+      const known = await knownUidls(String(acc.id));
+      try {
+        const scan = await pop3ScanMailbox({
+          host: pop3Host(acc.host),
+          username: acc.username,
+          password: acc.password,
+          knownUidls: known,
+          headerLimit: CAPTURE_HEADER_LIMIT,
+          fullLimit: Math.max(0, CAPTURE_FULL_LIMIT - fullFetched),
+          deadlineMs,
+          order: "oldest",
+          isComwelHeaders: isComwelHeaderBlock,
+        });
+        pending += scan.pending;
+        fullFetched += scan.fullFetched;
+        if (scan.stoppedEarly) stoppedEarly = true;
+        await processItems(acc, scan.items, known);
+      } catch (_) {
+        console.log(JSON.stringify(safeMailLog("pop3_failed", { account_id: String(acc.id), reason: "backlog" })));
+      }
+    }
   }
 
   return json({
     ok: true,
     saved,
     skipped,
-    mailbox: String(acc.id),
-    pending: scan.pending,
-    stopped_early: scan.stoppedEarly,
+    mailboxes: scanned,
+    pending,
+    stopped_early: stoppedEarly,
   });
 });
 
