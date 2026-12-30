@@ -2,7 +2,7 @@
 // 팩스 수집과 ERP 전송은 호출하지 않는다. 창구가 없거나 실패하면 조용히 다음에 다시 한다.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { resolveIntakeUrl } from "../_shared/erp-forward.js";
-import { syncStaffKeywords } from "../_shared/fax-staff.js";
+import { ERP_TIMEOUT_MS, syncStaffKeywords } from "../_shared/fax-staff.js";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -15,6 +15,8 @@ function json(body: unknown, status = 200) {
     headers: { ...cors, "Content-Type": "application/json" },
   });
 }
+
+const FAX_COLUMNS = "id,client_id,keyword,title,title_auto,title_learned,received_at,folder";
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -43,6 +45,7 @@ Deno.serve(async (req) => {
   const sb = createClient(url, service);
   const secret = Deno.env.get("ERP_INTAKE_SECRET") || "";
   const intakeUrl = resolveIntakeUrl(Deno.env.get("ERP_INTAKE_URL") || "https://gjsupport.xyz");
+  let lockToken = "";
 
   try {
     const result = await syncStaffKeywords({
@@ -50,33 +53,80 @@ Deno.serve(async (req) => {
       intakeUrl,
       nowMs: () => Date.now(),
       nowIso: () => new Date().toISOString(),
+      log: (entry: unknown) => console.log(JSON.stringify(entry)),
+      warn: (entry: unknown) => console.warn(JSON.stringify(entry)),
+      isHoliday: async (day: string) => {
+        const { data, error } = await sb.from("mps_holidays").select("day").eq("day", day).eq("confirmed", true).maybeSingle();
+        if (error) return { error };
+        return { holiday: Boolean(data) };
+      },
+      acquireLock: async (nowIso: string, staleIso: string) => {
+        // 비어 있거나 오래된 잠금만 바꾼다. 바뀐 행이 없으면 다른 실행이 돌고 있다.
+        lockToken = nowIso;
+        const { data, error } = await sb.from("fax_staff_sync")
+          .update({ running_since: nowIso })
+          .eq("id", "default")
+          .or(`running_since.is.null,running_since.lt."${staleIso}"`)
+          .select("id");
+        if (error) return { error };
+        if (data && data.length) return { acquired: true };
+        // 체크포인트 행이 아직 없으면 잠글 것이 없다. 아래 로직이 체크포인트를 만든다.
+        const row = await sb.from("fax_staff_sync").select("id").eq("id", "default").maybeSingle();
+        if (row.error) return { error: row.error };
+        return { acquired: !row.data };
+      },
+      releaseLock: async () => {
+        const { error } = await sb.from("fax_staff_sync")
+          .update({ running_since: null })
+          .eq("id", "default")
+          .eq("running_since", lockToken);
+        return { error };
+      },
       getCheckpoint: async () => {
-        const { data, error } = await sb.from("fax_staff_sync").select("since,cutoff").eq("id", "default").maybeSingle();
+        const { data, error } = await sb.from("fax_staff_sync").select("since,cutoff,erp_lookback_days").eq("id", "default").maybeSingle();
         if (error || !data) return null;
-        return { since: data.since, cutoff: data.cutoff };
+        return { since: data.since, cutoff: data.cutoff, erp_lookback_days: data.erp_lookback_days };
       },
       saveCheckpoint: async (row: { since: string; cutoff: string }) => {
-        await sb.from("fax_staff_sync").upsert({
-          id: "default",
-          since: row.since,
-          cutoff: row.cutoff,
-          updated_at: new Date().toISOString(),
-        });
+        // 잠금(running_since)을 건드리지 않도록 있는 행은 update 만 한다.
+        const upd = await sb.from("fax_staff_sync")
+          .update({ since: row.since, cutoff: row.cutoff, updated_at: new Date().toISOString() })
+          .eq("id", "default")
+          .select("id");
+        if (upd.error) return { error: upd.error };
+        if (upd.data && upd.data.length) return { error: null };
+        const { error } = await sb.from("fax_staff_sync").insert({ id: "default", since: row.since, cutoff: row.cutoff });
+        return { error };
+      },
+      listCandidates: async (cutoff: string) => {
+        const { data, error } = await sb.from("faxes")
+          .select(FAX_COLUMNS)
+          .gte("received_at", cutoff)
+          .neq("folder", "trash")
+          .or("keyword.is.null,keyword.eq.,title.is.null,title.eq.")
+          .order("received_at", { ascending: true })
+          .limit(500);
+        if (error) return { error };
+        const rows = data || [];
+        if (!rows.length) return { rows };
+        const checks = await sb.from("fax_staff_checks").select("fax_id,first_checked_at").in("fax_id", rows.map((r: { id: string }) => r.id));
+        if (checks.error) return { error: checks.error };
+        const first = new Map((checks.data || []).map((c: { fax_id: string; first_checked_at: string }) => [String(c.fax_id), c.first_checked_at]));
+        return { rows: rows.map((r: { id: string }) => ({ ...r, first_checked_at: first.get(String(r.id)) || null })) };
       },
       getResults: async (target: string, signature: string) => {
         const res = await fetch(target, {
           method: "GET",
           headers: { "X-MPS-Signature": signature },
+          signal: AbortSignal.timeout(ERP_TIMEOUT_MS),
         });
         let body = null;
         try { body = await res.json(); } catch (_) { body = null; }
         return { ok: res.ok, status: res.status, body };
       },
-      getFax: async (id: string) => {
-        const full = await sb.from("faxes").select("id,client_id,keyword,title,title_auto,title_learned,received_at").eq("id", id).maybeSingle();
-        if (!full.error) return full.data;
-        const basic = await sb.from("faxes").select("id,client_id,keyword,title,received_at").eq("id", id).maybeSingle();
-        return basic.data;
+      getFaxes: async (ids: string[]) => {
+        const { data, error } = await sb.from("faxes").select(FAX_COLUMNS).in("id", ids);
+        return error ? { error } : { rows: data || [] };
       },
       getBranchName: async (clientId: string) => {
         if (!clientId) return "";
@@ -88,24 +138,41 @@ Deno.serve(async (req) => {
         return error ? [] : (data || []);
       },
       markLearned: async (id: string) => {
-        await sb.from("faxes").update({ title_learned: true }).eq("id", id);
+        const { error } = await sb.from("faxes").update({ title_learned: true }).eq("id", id).neq("folder", "trash");
+        return { error };
       },
       savePattern: async (docKind: string, suffix: string) => {
-        const { data } = await sb.from("title_patterns").select("count").eq("doc_kind", docKind).eq("suffix", suffix).maybeSingle();
-        const count = (data?.count || 0) + 1;
-        await sb.from("title_patterns").upsert({ doc_kind: docKind, suffix, count });
+        const cur = await sb.from("title_patterns").select("count").eq("doc_kind", docKind).eq("suffix", suffix).maybeSingle();
+        if (cur.error) return { error: cur.error };
+        const count = (cur.data?.count || 0) + 1;
+        const { error } = await sb.from("title_patterns").upsert({ doc_kind: docKind, suffix, count });
+        return { error };
       },
       saveKeyword: async (id: string, patch: { keyword: string }) => {
-        await sb.from("faxes").update(patch).eq("id", id).or("keyword.is.null,keyword.eq.");
+        const { error } = await sb.from("faxes").update(patch).eq("id", id).neq("folder", "trash").or("keyword.is.null,keyword.eq.");
+        return { error };
       },
       saveTitle: async (id: string, patch: { title: string; title_auto: boolean }) => {
-        await sb.from("faxes").update(patch).eq("id", id).or("title.is.null,title.eq.");
+        const { error } = await sb.from("faxes").update(patch).eq("id", id).neq("folder", "trash").or("title.is.null,title.eq.");
+        return { error };
+      },
+      markChecked: async (ids: string[], at: string) => {
+        const { error } = await sb.from("fax_staff_checks").upsert(
+          ids.map((id) => ({ fax_id: id, first_checked_at: at })),
+          { onConflict: "fax_id", ignoreDuplicates: true },
+        );
+        return { error };
       },
     });
-    console.log(JSON.stringify({ event: "fax_staff_sync", updated: result.updated || 0, skipped: result.skipped || "" }));
     return json(result);
   } catch (_) {
-    console.log(JSON.stringify({ event: "fax_staff_sync", skipped: "error" }));
+    console.warn(JSON.stringify({ event: "fax_staff_sync", warn: "error" }));
+    if (lockToken) {
+      try {
+        await sb.from("fax_staff_sync").update({ running_since: null }).eq("id", "default").eq("running_since", lockToken);
+      } catch (_) { /* 오래된 잠금은 다음 실행이 푼다 */ }
+    }
     return json({ ok: true, skipped: "error", updated: 0 });
   }
 });
+
