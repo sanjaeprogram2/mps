@@ -371,3 +371,131 @@ describe("부천 문서명 규칙: 동기화", () => {
     assert.equal(h.faxes.get("b").title, "노무제공내역서");
   });
 });
+
+describe("부천 문서명 규칙: ERP #339 추가 칸", () => {
+  const empty = { decision: "", benefit: "", result: "", supplement_topic: "", additional_injury: false };
+  const base = { match: "matched", victim_name: "홍길동", victim_branch: "부천지사", doc_branch: "부천지사" };
+  const build = (extra) => buildBucheonFaxTitle({ ...base, ...extra }, BRANCH);
+  const fresh = (extra) => build({ ...empty, ...extra });
+
+  it("자격이력은 insurance 가 고용 또는 산재일 때만 쓴다", () => {
+    assert.equal(fresh({ doc_kind: "고용보험 자격이력", doc_sub: "자격이력", insurance: "고용" }), "홍길동 고용보험");
+    assert.equal(fresh({ doc_kind: "고용보험 자격이력", doc_sub: "자격이력", insurance: "산재" }), "홍길동 산재보험");
+    assert.equal(fresh({ doc_kind: "고용보험 자격이력", doc_sub: "자격이력", insurance: "" }), "");
+  });
+
+  it("소견서는 additional_injury 의 true 와 false 를 구분한다", () => {
+    assert.equal(fresh({ victim_name: "윤화영", doc_kind: "소견서", additional_injury: true }), "윤화영 추가상병소견서");
+    assert.equal(fresh({ victim_name: "조형록", doc_kind: "소견서", additional_injury: false }), "조형록 소견서");
+    assert.equal(build({ doc_kind: "소견서" }), "");
+    for (const v of [null, ""]) assert.equal(build({ doc_kind: "소견서", additional_injury: v }), "");
+    for (const v of ["true", "false", "1", 0]) assert.equal(build({ doc_kind: "소견서", additional_injury: v }), "");
+    assert.equal(build({ doc_kind: "추가상병 소견서" }), "홍길동 추가상병소견서");
+    assert.equal(build({ doc_kind: "추가상병 소견서", additional_injury: false }), "");
+    assert.equal(fresh({ doc_kind: "진단서", additional_injury: true }), "홍길동 진단서");
+  });
+
+  it("결정통지서는 결정 대상을 쓰고 지급 결과를 문서명에 덧붙이지 않는다", () => {
+    assert.equal(fresh({ victim_name: "홍철호", doc_kind: "결정통지서", decision: "휴업급여", benefit: "휴업급여", result: "지급" }), "홍철호 휴업급여 결정통지서");
+    assert.equal(fresh({ victim_name: "홍철호", doc_kind: "결정통지서", decision: "장해일시금", result: "지급" }), "홍철호 장해일시금 결정통지서");
+    assert.equal(fresh({ victim_name: "김홍광", doc_kind: "결정통지서", decision: "본인부담 치료비", result: "지급" }), "김홍광 본인부담치료비 결정통지서");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "부지급", benefit: "장해급여" }), "홍길동 장해급여 결정통지서");
+    assert.equal(fresh({ doc_kind: "결정통지서", benefit: "요양급여", result: "지급" }), "홍길동 요양급여 결정통지서");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "휴업급여 부지급", result: "부지급" }), "홍길동 휴업급여 결정통지서");
+  });
+
+  it("처리결과알림은 benefit 을 쓴다", () => {
+    assert.equal(fresh({ victim_name: "장현규", doc_kind: "처리결과알림", benefit: "장해급여", decision: "부지급" }), "장현규 장해급여 처리결과알림");
+    assert.equal(fresh({ doc_kind: "장해급여 청구서 처리결과 알림", benefit: "장해급여", result: "지급" }), "홍길동 장해급여 처리결과알림");
+    assert.equal(fresh({ doc_kind: "처리결과알림", decision: "장해급여" }), "홍길동 장해급여 처리결과알림");
+    assert.equal(fresh({ doc_kind: "처리결과알림", decision: "부지급" }), "");
+    assert.equal(fresh({ doc_kind: "처리결과알림", result: "지급" }), "");
+  });
+
+  it("결정 내용이 서로 다르거나 잘못 읽힌 값이면 쓰지 않는다", () => {
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "(주)대우건설(건설일괄_산재)", result: "지급" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "(주)대우건설(건설일괄_산재)", benefit: "휴업급여" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "장해일시금", benefit: "휴업급여", result: "지급" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "부지급", benefit: "장해급여", result: "지급" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", decision: "부지급" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", result: "지급" }), "");
+    assert.equal(fresh({ doc_kind: "처리결과알림", decision: "휴업급여", benefit: "장해급여" }), "");
+    assert.equal(fresh({ doc_kind: "결정통지서", benefit: ["장해급여"] }), "");
+  });
+
+  it("보완요청은 supplement_topic 을 쓰고 다른 문서 종류를 임의로 바꾸지 않는다", () => {
+    assert.equal(fresh({ victim_name: "김송학", doc_kind: "보완요청", supplement_topic: "소음성난청" }), "김송학 소음성난청 보완요청");
+    assert.equal(fresh({ doc_kind: "보완요청", supplement_topic: "COPD" }), "홍길동 COPD 보완요청");
+    assert.equal(fresh({ doc_kind: "보완요청", supplement_topic: "소음성난청, 근골격계" }), "");
+    assert.equal(fresh({ doc_kind: "기타 안내문", supplement_topic: "소음성난청" }), "");
+  });
+
+  it("새 칸이 없거나 비어 있으면 기존 동작을 유지한다", () => {
+    const blanks = { decision: null, benefit: "", result: "  ", supplement_topic: null };
+    assert.equal(build({ ...blanks, doc_kind: "결정통지서" }), "");
+    assert.equal(build({ ...blanks, doc_kind: "처리결과알림", doc_detail: "장해급여" }), "홍길동 장해급여 처리결과알림");
+    assert.equal(build({ ...blanks, doc_kind: "보완요청", doc_detail: "소음성난청" }), "홍길동 소음성난청 보완요청");
+    assert.equal(build({ ...blanks, doc_kind: "보완요청" }), "");
+    assert.equal(build({ doc_kind: "결정통지서", decision: "휴업급여" }), "홍길동 휴업급여 결정통지서");
+    assert.equal(build({ doc_kind: "결정통지서", decision: "기존결정" }), "홍길동 기존결정 결정통지서");
+    assert.equal(build({ doc_kind: "소견서", doc_sub: "일반", additional_injury: null }), "홍길동 소견서");
+  });
+
+  it("다른 지사 재해자와 정리된 병원명을 그대로 쓴다", () => {
+    const other = { victim_name: "김관재", victim_branch: "금천" };
+    assert.equal(fresh({ ...other, doc_kind: "소견서", additional_injury: true }), "김관재(금천) 추가상병소견서");
+    assert.equal(fresh({ ...other, doc_kind: "처리결과알림", benefit: "장해급여" }), "김관재(금천) 장해급여 처리결과알림");
+    assert.equal(fresh({ ...other, doc_kind: "보완요청", supplement_topic: "난청" }), "김관재(금천) 난청 보완요청");
+    assert.equal(fresh({ ...other, doc_sub: "자격이력", insurance: "산재" }), "김관재(금천) 산재보험");
+    assert.equal(fresh({ doc_kind: "진찰요구서", exam_type: "난청특진", exam_hospital: "부천우리병원" }), "홍길동 난청특진 부천우리병원");
+    assert.equal(build({ ...other, match: "unclassified", doc_kind: "소견서", additional_injury: true }), "");
+  });
+
+  it("기존 자동 문서명과 ERP 문서 종류가 다르면 확인된 종류만 쓴다", () => {
+    const opt = { manualColumn: true };
+    const item = { ...base, ...empty, doc_kind: "결정통지서", benefit: "장해급여", decision: "부지급" };
+    assert.equal(bucheonTitlePatch({ title: "처리결과알림", title_auto: true }, item, BRANCH, opt).title, "홍길동 장해급여 처리결과알림");
+    assert.equal(bucheonTitlePatch({ title: "결정통지서", title_auto: true }, { ...item, doc_kind: "처리결과알림" }, BRANCH, opt), null);
+    assert.equal(bucheonTitlePatch({ title: "본인부담 치료비 통지서", title_auto: true }, item, BRANCH, opt), null);
+    assert.equal(item.doc_kind, "결정통지서");
+  });
+
+  it("새 칸이 있어도 직원 문서명과 묶음 문서는 보호한다", () => {
+    const opt = { manualColumn: true };
+    const items = [
+      { ...base, ...empty, doc_kind: "소견서", additional_injury: true },
+      { ...base, ...empty, doc_kind: "결정통지서", benefit: "휴업급여" },
+      { ...base, ...empty, doc_kind: "보완요청", supplement_topic: "소음성난청" },
+      { ...base, ...empty, doc_sub: "자격이력", insurance: "산재" },
+    ];
+    for (const item of items) {
+      assert.equal(bucheonTitlePatch({ title: "소견서", title_auto: true, title_manual: true }, item, BRANCH, opt), null);
+      assert.equal(bucheonTitlePatch({ title: "", title_manual: true }, item, BRANCH, opt), null);
+      assert.equal(bucheonTitlePatch({ title: "소견서", title_auto: false }, item, BRANCH, opt), null);
+      assert.equal(bucheonTitlePatch({ title: "소견서", title_auto: true }, item, BRANCH, { manualColumn: false }), null);
+      assert.equal(bucheonTitlePatch({ title: "직원이 쓴 문서명", title_auto: true }, item, BRANCH, opt), null);
+      assert.equal(bucheonTitlePatch({ title: "소견서, 결정통지서", title_auto: true }, item, BRANCH, opt), null);
+    }
+  });
+
+  it("동기화는 ERP 를 한 번만 부르고 부천 문서명만 기존 조건으로 저장하며 다른 지사는 유지한다", async () => {
+    const opinion = daily("b", { ...empty, doc_kind: "소견서", doc_sub: "", additional_injury: true, title_suggestion: "ERP 제안" });
+    const other = daily("o", { ...empty, doc_kind: "소견서", doc_sub: "", additional_injury: true, title_suggestion: "ERP 제안" });
+    const race = daily("r", { ...empty, doc_kind: "보완요청", doc_sub: "", supplement_topic: "소음성난청" });
+    const h = harness({
+      faxes: [
+        { id: "b", client_id: BUCHEON, received_at: "2026-12-31T01:00:00Z", title: "소견서", title_auto: true },
+        { id: "o", client_id: "other", received_at: "2026-12-31T01:00:00Z" },
+        { id: "r", client_id: BUCHEON, received_at: "2026-12-31T01:00:00Z", title: "자료보완요청", title_auto: true },
+      ],
+      items: [opinion, other, race],
+      raceTitle: { r: "직원 수정" },
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(h.faxes.get("b").title, "한옥자 추가상병소견서");
+    assert.equal(h.faxes.get("r").title, "직원 수정");
+    assert.equal(h.faxes.get("o").title, buildFaxTitle(other, "시흥지사", []));
+    assert.deepEqual(h.calls.bucheonTitles.find((c) => c.id === "b").previous, "소견서");
+  });
+});

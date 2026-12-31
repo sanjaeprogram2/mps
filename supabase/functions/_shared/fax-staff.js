@@ -249,12 +249,75 @@ function insuranceWord(value) {
   return "";
 }
 
+/** ERP #339 가 더하는 fax/results 칸. 값 형식이 다르면 모르는 값으로 본다. */
+function erpText(item, key) {
+  const v = item?.[key];
+  if (v === undefined || v === null || typeof v !== "string") return "";
+  return v.replace(/\s+/g, "").trim();
+}
+function hasNewDecisionFormat(item) {
+  return ["benefit", "result", "supplement_topic", "additional_injury"].some((k) => Object.prototype.hasOwnProperty.call(item, k));
+}
+
+const DECISION_SUBJECTS = [
+  "본인부담치료비", "본인부담의료비", "휴업급여", "장해급여", "장해일시금", "장해보상일시금",
+  "장해보상연금", "장해연금", "장해일시보상금", "요양급여", "장의비", "간병급여", "상병보상연금",
+  "유족급여", "유족보상연금", "유족보상일시금", "유족연금", "직업재활급여", "재활급여",
+  "최초요양", "재요양", "추가상병", "요양", "치료종결",
+];
+const DECISION_OUTCOMES = {
+  "지급": "positive", "승인": "positive", "인정": "positive",
+  "부지급": "negative", "불승인": "negative", "불인정": "negative", "각하": "negative", "반려": "negative",
+  "일부승인": "partial", "일부지급": "partial", "지급제한": "negative",
+};
+const sortedByLength = (xs) => [...xs].sort((a, b) => b.length - a.length);
+
+/** 결정 항목을 대상(휴업급여 등)과 결과(지급·부지급 등)로 나눈다. 알아볼 수 없으면 null. */
+function parseDecisionValue(value) {
+  if (Object.prototype.hasOwnProperty.call(DECISION_OUTCOMES, value)) return { subject: "", outcome: value };
+  for (const subject of sortedByLength(DECISION_SUBJECTS)) {
+    if (value === subject) return { subject, outcome: "" };
+    if (value.startsWith(subject)) {
+      const rest = value.slice(subject.length).replace(/^[·\-:/()（）]+|[·\-:/()（）]+$/g, "").replace(/결정$/, "");
+      if (Object.prototype.hasOwnProperty.call(DECISION_OUTCOMES, rest)) return { subject, outcome: rest };
+    }
+  }
+  return null;
+}
+
+/** ERP #339 의 decision, benefit, result 에서 결정 대상 하나를 고른다. 불분명하면 "". */
+function decisionSubject(item) {
+  let subject = "";
+  let polarity = "";
+  for (const key of ["decision", "benefit", "result"]) {
+    const raw = item[key];
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw !== "string") return "";
+    const value = erpText(item, key);
+    if (!value) continue;
+    const parsed = parseDecisionValue(value);
+    if (!parsed) return "";
+    if (key === "benefit" && (!parsed.subject || parsed.outcome)) return "";
+    if (parsed.subject) {
+      if (subject && subject !== parsed.subject) return "";
+      subject = parsed.subject;
+    }
+    if (parsed.outcome) {
+      const p = DECISION_OUTCOMES[parsed.outcome];
+      if (polarity && polarity !== p) return "";
+      polarity = p;
+    }
+  }
+  return subject;
+}
+
 const GENERIC_DOC_KINDS = new Set(["", "기타", "기타 안내문", "안내문", "미분류", "알 수 없음"]);
 
 /**
  * 부천 문서명. 만들 수 없으면 "".
  * item: match, victim_name, victim_branch, doc_branch, doc_kind, doc_sub, insurance,
- *       exam_type, disease, exam_hospital, decision(선택), doc_detail(선택)
+ *       exam_type, disease, exam_hospital, decision, benefit, result, supplement_topic,
+ *       additional_injury(ERP #339), doc_detail(선택)
  */
 export function buildBucheonFaxTitle(item, faxBranch) {
   if (!item || item.match !== "matched") return "";
@@ -289,9 +352,17 @@ export function buildBucheonFaxTitle(item, faxBranch) {
     return join(who, "일용근로노무제공내역");
   }
 
-  // 소견서: 추가상병인지 아닌지 알 수 있을 때만.
+  // 소견서: ERP #339 additional_injury(true/false). 없으면 기존 방식.
   if (/소견서/.test(kind)) {
+    const add = item.additional_injury;
     const hint = kind + " " + sub + " " + String(item.doc_detail || "");
+    if (add === true) return join(who, "추가상병소견서");
+    if (add === false) {
+      // 문서 종류 자체가 추가상병소견서인데 false 이면 서로 맞지 않으므로 쓰지 않는다.
+      if (/추가\s*상병/.test(kind)) return "";
+      return join(who, "소견서");
+    }
+    if (add !== undefined && add !== null && !(typeof add === "string" && !add.trim())) return "";
     if (/추가\s*상병/.test(hint)) return join(who, "추가상병소견서");
     if (/요양\s*급여\s*신청\s*소견서/.test(hint) || sub === "일반") return join(who, "소견서");
     return "";
@@ -299,8 +370,18 @@ export function buildBucheonFaxTitle(item, faxBranch) {
 
   // 결정통지서: 결정내용이 있을 때만. 처리결과알림이면 그 이름으로.
   if (/결정\s*통지서|처리\s*결과\s*알림/.test(kind)) {
+    const isResultNotice = /처리\s*결과\s*알림/.test(kind);
+    const anyDecision = ["decision", "benefit", "result"].some((k) => {
+      const v = item[k];
+      return v !== undefined && v !== null && !(typeof v === "string" && !v.trim());
+    });
+    if (hasNewDecisionFormat(item) && anyDecision) {
+      const subject = decisionSubject(item);
+      if (subject) return join(who, subject, isResultNotice ? "처리결과알림" : "결정통지서");
+      return "";
+    }
     const decision = String(item.decision || "").replace(/\s+/g, "").trim();
-    if (/처리\s*결과\s*알림/.test(kind)) {
+    if (isResultNotice) {
       const what = String(item.doc_detail || decision || "").trim();
       return what ? join(who, what, "처리결과알림") : "";
     }
@@ -308,8 +389,15 @@ export function buildBucheonFaxTitle(item, faxBranch) {
     return join(who, decision, "결정통지서");
   }
 
-  // 보완요청: 문서 내용(예: 소음성난청)을 알 때만.
+  // 보완요청: ERP #339 supplement_topic. 없으면 기존 doc_detail.
   if (/보완\s*요청/.test(kind) || /보완\s*요청/.test(sub)) {
+    const rawTopic = item.supplement_topic;
+    if (rawTopic !== undefined && rawTopic !== null && !(typeof rawTopic === "string" && !rawTopic.trim())) {
+      if (typeof rawTopic !== "string") return "";
+      const topic = erpText(item, "supplement_topic").replace(/보완요청$/, "");
+      if (!/^[가-힣A-Za-z0-9·]+$/.test(topic) || topic.length > 30 || /^[0-9]+$/.test(topic)) return "";
+      return join(who, topic, "보완요청");
+    }
     const detail = String(item.doc_detail || "").replace(/\s+/g, "").trim();
     if (!detail) return "";
     return join(who, detail, "보완요청");
@@ -374,8 +462,22 @@ export function bucheonTitlePatch(fax, item, faxBranch, opts = {}) {
     if (isCombinedTitle(current)) return null;
     if (!isKindOnlyTitle(current, item?.victim_name)) return null;
   }
-  const next = buildBucheonFaxTitle(item, faxBranch);
+  // 예전에 ERP 가 처리결과알림을 결정통지서로 저장한 경우, MPS 의 기존 자동 문서명으로 종류를 가른다.
+  // 위 보호 조건을 모두 통과한 문서명에만 적용한다.
+  let titleItem = item;
+  const compactCurrent = current.replace(/\s+/g, "");
+  const erpKind = String(item?.doc_kind || "").replace(/\s+/g, "");
+  const hasDecisionValues = Boolean(item && ["decision", "benefit", "result"].some((k) => erpText(item, k)));
+  if (item && current && hasNewDecisionFormat(item) && hasDecisionValues) {
+    if (compactCurrent === "처리결과알림" && /결정통지서/.test(erpKind)) {
+      titleItem = { ...item, doc_kind: "처리결과알림" };
+    } else if (/처리결과알림/.test(erpKind) && ["결정통지서", "보험급여결정통지서", "본인부담치료비통지서"].includes(compactCurrent)) {
+      return null;
+    }
+  }
+  const next = buildBucheonFaxTitle(titleItem, faxBranch);
   if (!next || next === current) return null;
+  if (item && hasNewDecisionFormat(item) && hasDecisionValues && compactCurrent === "본인부담치료비통지서" && !next.endsWith("본인부담치료비 결정통지서")) return null;
   return { title: next, title_auto: true, previous: current };
 }
 
