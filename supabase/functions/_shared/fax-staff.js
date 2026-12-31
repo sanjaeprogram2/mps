@@ -21,12 +21,47 @@ export const BACKLOG_MAX_ERP_CALLS = 3;
 /** 결과가 없던 후보를 다시 확인하기까지 두는 최소 간격. */
 export const RECHECK_INTERVAL_MS = 15 * 60 * 1000;
 /** ERP 타임아웃·오류 뒤 ERP 를 부르지 않는 시간. */
-export const ERP_BACKOFF_MS = 10 * 60 * 1000;
+export const ERP_BACKOFF_MS = 9 * 60 * 1000;
 /** 결과가 없는 팩스를 처음 조회한 뒤 이 시간이 지나면 대상에서 뺀다. */
 export const GIVE_UP_AFTER_MS = 24 * 60 * 60 * 1000;
 /** 잠금이 이보다 오래되면 죽은 실행으로 보고 새로 잡는다. */
 export const LOCK_STALE_MS = 2 * 60 * 1000;
 export const TRASH_FOLDER = "trash";
+
+/** ERP 미연결 답을 받은 뒤 이 시간이 지나도록 그대로면 반복 확인에서 뺀다. */
+export const NO_VICTIM_GRACE_MS = 2 * 60 * 60 * 1000;
+/** 뒤로 돌아가 보는 재확인은 이 간격보다 자주 하지 않는다. */
+export const RECHECK_LOOKBACK_EVERY_MS = 60 * 60 * 1000;
+/** 재확인 시작점을 수신 시각보다 조금 앞에 둔다(ERP 는 updated_at > since 만 준다). */
+export const RECHECK_START_MARGIN_MS = 10 * 60 * 1000;
+
+const NOTICE_RE = /(fax|팩스|펙스)\s*수신\s*알림|안내문/i;
+
+/** MPS 제목이나 ERP 문서 종류가 FAX수신알림·안내문이면 재해자가 없는 문서로 본다. */
+export function isNoticeDoc(fax) {
+  return NOTICE_RE.test(String(fax?.title || "")) || NOTICE_RE.test(String(fax?.erp_doc_kind || ""));
+}
+
+/** ERP 가 미연결(unclassified/info)이거나 담당자 없이 답했는지. 답을 저장한 적이 없으면 false. */
+export function erpAnsweredNoVictim(fax) {
+  const match = String(fax?.erp_match || "").trim();
+  if (!match) return false;
+  if (match === "unclassified" || match === "info") return true;
+  return fax?.erp_staff_empty === true;
+}
+
+/** 반복 확인 대상에서 뺄 팩스. 휴지통, FAX수신알림·안내문, 미연결 답 뒤 2시간이 지난 건. */
+export function isRepeatExcluded(fax, nowMs) {
+  if (isTrash(fax)) return true;
+  if (isNoticeDoc(fax)) return true;
+  if (!erpAnsweredNoVictim(fax)) return false;
+  const first = fax?.first_checked_at ? Date.parse(fax.first_checked_at) : NaN;
+  const answered = fax?.erp_answered_at ? Date.parse(fax.erp_answered_at) : NaN;
+  const base = Number.isFinite(first) ? first : answered;
+  if (!Number.isFinite(base)) return false;
+  return nowMs - base >= NO_VICTIM_GRACE_MS;
+}
+
 
 export function resultsQuery(since, limit = STAFF_RESULT_LIMIT) {
   const n = Math.max(1, Math.min(STAFF_RESULT_MAX, Number(limit) || STAFF_RESULT_LIMIT));
@@ -219,6 +254,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
   const giveUpBefore = nowMs - GIVE_UP_AFTER_MS;
   const candidates = [];
   let expired = 0;
+  let excluded = 0;
   for (const fax of listed.rows || []) {
     if (!fax || isTrash(fax)) continue;
     if (!faxIsNewEnough(fax, cutoff)) continue;
@@ -228,11 +264,13 @@ async function runLocked(deps, { log, warn, nowMs }) {
       expired += 1;
       continue;
     }
+    // 재해자가 없는 문서(FAX수신알림·안내문, 미연결로 답한 뒤 2시간이 지난 건)는 반복 확인하지 않는다.
+    // 나중에 ERP 에서 연결되면 updated_at 이 바뀌어 아래 증분 조회(since 이후)에 다시 나온다.
+    if (isRepeatExcluded(fax, nowMs)) {
+      excluded += 1;
+      continue;
+    }
     candidates.push(fax);
-  }
-  if (!candidates.length) {
-    log({ event: "fax_staff_sync", candidates: 0, expired, erp_calls: 0, updated: 0 });
-    return { ok: true, skipped: "no_candidates", updated: 0, candidates: 0, expired, erp_calls: 0 };
   }
 
   const lookbackDays = Number(checkpoint.erp_lookback_days) > 0
@@ -241,13 +279,14 @@ async function runLocked(deps, { log, warn, nowMs }) {
   // ERP 가 실제로 돌려주는 가장 오래된 시각. 여유를 둔다.
   const floorMs = nowMs - lookbackDays * 24 * 60 * 60 * 1000 + LOOKBACK_MARGIN_MS;
 
+  // 4. 조회 시작점(since)은 ERP 가 돌려준 next_since 로만 앞으로 간다.
+  //    비어 있는 오래된 팩스의 수신 시각에 묶이지 않는다.
+  const storedSinceMs = Date.parse(checkpoint.since || "");
+  const watermarkMs = Math.max(Number.isFinite(storedSinceMs) ? storedSinceMs : floorMs, floorMs);
+
   candidates.sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
   const beyond = candidates.filter((f) => Date.parse(f.received_at) < floorMs).length;
 
-  // 4. 이번에 ERP 에 물어볼 후보를 고른다.
-  //    - 한 번도 조회하지 않은 후보(조회 가능한 구간 안)가 있으면 그것들만 본다. 새 팩스가 since 를 끌고 가지 않게.
-  //    - 없으면 마지막 확인 뒤 15분이 지난 후보만 본다.
-  //    - 둘 다 없으면 ERP 를 부르지 않는다.
   const lastCheckMs = (f) => {
     const last = f.last_checked_at ? Date.parse(f.last_checked_at) : NaN;
     if (Number.isFinite(last)) return last;
@@ -255,33 +294,57 @@ async function runLocked(deps, { log, warn, nowMs }) {
     return Number.isFinite(first) ? first : NaN;
   };
   const inLookback = (f) => Date.parse(f.received_at) >= floorMs;
-  const neverChecked = candidates.filter((f) => !Number.isFinite(lastCheckMs(f)) && inLookback(f));
-  let mode = "";
-  let focus = [];
-  if (neverChecked.length) {
-    mode = "new";
-    focus = neverChecked;
-  } else {
-    const recheckBefore = nowMs - RECHECK_INTERVAL_MS;
-    focus = candidates.filter((f) => {
-      const last = lastCheckMs(f);
-      return Number.isFinite(last) && last <= recheckBefore && inLookback(f);
-    });
-    if (focus.length) mode = "recheck";
+
+  // 지난 실행이 뒤로 돌아가 보는 재확인을 끝내지 못했으면 이어서 본다.
+  const savedCursor = checkpoint.scan_cursor ? Date.parse(checkpoint.scan_cursor) : NaN;
+  const continueRecheck = checkpoint.scan_mode === "recheck" && Number.isFinite(savedCursor)
+    && savedCursor >= floorMs && savedCursor < watermarkMs;
+
+  // 증분 조회가 놓쳤을 수 있는 후보: 받았지만 since 보다 먼저 ERP 에서 처리된 새 팩스,
+  // 또는 결과에는 나왔지만 아직 담당자가 없는(matched, 담당자 있음) 팩스.
+  const recheckBefore = nowMs - RECHECK_INTERVAL_MS;
+  // 지난 증분 조회가 쪽을 남기고 멈췄으면, 아직 확인하지 않은 새 팩스는 뒤쪽 쪽에 있을 수 있다.
+  // 그때는 뒤로 돌아가지 않고 증분을 이어 본다.
+  const incrementalPartial = checkpoint.scan_mode === "partial";
+  const missedNew = incrementalPartial ? [] : candidates.filter((f) => !Number.isFinite(lastCheckMs(f)) && inLookback(f)
+    && Date.parse(f.received_at) < watermarkMs);
+  const pendingStaff = candidates.filter((f) => {
+    const last = lastCheckMs(f);
+    return Number.isFinite(last) && last <= recheckBefore && inLookback(f);
+  });
+  const recheckPool = [...missedNew, ...pendingStaff]
+    .sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
+  const lastRecheckMs = checkpoint.last_recheck_at ? Date.parse(checkpoint.last_recheck_at) : NaN;
+  const recheckGapOk = !Number.isFinite(lastRecheckMs) || lastRecheckMs <= nowMs - RECHECK_LOOKBACK_EVERY_MS;
+  const wantRecheck = continueRecheck || (recheckPool.length > 0 && (missedNew.length > 0 || recheckGapOk));
+
+  let mode = wantRecheck ? "recheck" : "incremental";
+  let sinceMs;
+  if (mode === "recheck") {
+    if (continueRecheck) {
+      sinceMs = savedCursor;
+    } else {
+      sinceMs = Math.max(Date.parse(recheckPool[0].received_at) - RECHECK_START_MARGIN_MS, floorMs);
+    }
+    if (sinceMs >= watermarkMs) {
+      // 되돌아갈 필요가 없다. 증분 조회로 충분하다.
+      mode = "incremental";
+    }
   }
-  if (!focus.length) {
-    log({ event: "fax_staff_sync", candidates: candidates.length, expired, beyond_lookback: beyond, erp_calls: 0, updated: 0 });
-    return {
-      ok: true, skipped: "recheck_wait", updated: 0, candidates: candidates.length, expired,
-      beyond_lookback: beyond, erp_calls: 0,
-    };
+  if (mode === "incremental") sinceMs = watermarkMs;
+
+  // 채울 후보가 없고 되돌아가 볼 것도 없으면 ERP 를 부르지 않는다.
+  // 반복 확인에서 뺀 팩스만 남아 있어도 증분 조회는 한다. 나중에 ERP 에서 연결되면 그때 채운다.
+  if (!candidates.length && !excluded && mode !== "recheck") {
+    log({ event: "fax_staff_sync", candidates: 0, expired, excluded, erp_calls: 0, updated: 0 });
+    return { ok: true, skipped: "no_candidates", updated: 0, candidates: 0, expired, excluded, erp_calls: 0 };
   }
 
   // 5. 직전 ERP 타임아웃·오류 뒤 쉬는 시간이면 ERP 를 부르지 않는다.
   const backoffMs = checkpoint.backoff_until ? Date.parse(checkpoint.backoff_until) : NaN;
   if (Number.isFinite(backoffMs) && backoffMs > nowMs) {
-    log({ event: "fax_staff_sync", candidates: candidates.length, due: focus.length, erp_calls: 0, updated: 0, skipped: "backoff" });
-    return { ok: true, skipped: "backoff", updated: 0, candidates: candidates.length, due: focus.length, erp_calls: 0 };
+    log({ event: "fax_staff_sync", candidates: candidates.length, excluded, erp_calls: 0, updated: 0, skipped: "backoff" });
+    return { ok: true, skipped: "backoff", updated: 0, candidates: candidates.length, excluded, erp_calls: 0 };
   }
 
   const backoff = async () => {
@@ -290,28 +353,18 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (failed(r)) warn({ event: "fax_staff_sync", warn: "backoff_save_failed" });
   };
 
-  // since = 이번 호출로 확인할 후보 중 가장 오래된 수신 시각.
-  // 지난 실행이 한 쪽만 보고 멈췄으면 그다음 쪽(scan_cursor)부터 이어서 본다.
-  const oldestMs = Date.parse(focus[0].received_at);
-  let sinceMs = Math.max(oldestMs, floorMs);
-  const savedCursor = checkpoint.scan_cursor ? Date.parse(checkpoint.scan_cursor) : NaN;
-  if (
-    checkpoint.scan_mode === mode && Number.isFinite(savedCursor)
-    && savedCursor > sinceMs && savedCursor <= nowMs
-  ) {
-    sinceMs = savedCursor;
-  }
-
   // 한 번도 조회하지 않은 후보가 50건을 넘는 백로그일 때만 최대 3회.
+  const neverChecked = candidates.filter((f) => !Number.isFinite(lastCheckMs(f)) && inLookback(f));
   const maxCalls = neverChecked.length > BACKLOG_THRESHOLD ? BACKLOG_MAX_ERP_CALLS : MAX_ERP_CALLS_PER_RUN;
 
-  const focusIds = new Set(focus.map((f) => String(f.id)));
+  const candidateIds = new Set(candidates.map((f) => String(f.id)));
   const seen = new Map(); // id -> ERP item
   const missing = new Set();
   let calls = 0;
   let complete = false; // 조회 구간을 끝까지 봤는지
   let cursor = iso(sinceMs);
   let nextCursor = "";
+  let reachedMs = sinceMs; // 이번 실행이 읽은 마지막 위치(next_since)
 
   while (calls < maxCalls) {
     const ts = Math.floor(deps.nowMs() / 1000);
@@ -337,8 +390,17 @@ async function runLocked(deps, { log, warn, nowMs }) {
       if (!item || !item.mps_doc_id) continue;
       seen.set(String(item.mps_doc_id), item);
     }
-    const next = nextCheckpoint(body, cursor);
+    // next_since 가 없으면 이번 쪽 마지막 결과의 updated_at 을 쓴다. 그것도 없으면 옮기지 않는다.
+    let next = nextCheckpoint(body, "");
+    if (!next) {
+      for (const item of items) {
+        const t = item && item.updated_at ? Date.parse(item.updated_at) : NaN;
+        if (Number.isFinite(t) && (!next || t > Date.parse(next))) next = iso(t);
+      }
+    }
+    if (!next) next = cursor;
     const nextMs = Date.parse(next);
+    if (Number.isFinite(nextMs) && nextMs > reachedMs) reachedMs = nextMs;
     if (items.length < STAFF_RESULT_LIMIT) {
       complete = true;
       break;
@@ -349,20 +411,21 @@ async function runLocked(deps, { log, warn, nowMs }) {
     }
     cursor = next;
     nextCursor = next;
-    // 이번 확인 대상이 모두 결과에 나왔으면 더 부르지 않는다.
-    let pending = false;
-    for (const id of focusIds) if (!seen.has(id)) pending = true;
-    if (!pending) {
+    if (mode === "recheck" && nextMs >= watermarkMs) {
+      // 재확인이 증분 위치까지 따라잡았다. 나머지는 다음 증분 조회가 본다.
       complete = true;
       break;
     }
   }
 
-  // 쪽이 꽉 차서 멈췄으면 다음 실행이 이어서 보도록 위치를 남긴다. 끝까지 봤으면 지운다.
+  // 재확인이 쪽을 남기고 멈췄으면 다음 실행이 이어서 본다. 그 밖에는 이어볼 위치를 지운다.
   if (deps.saveScan) {
-    const scan = complete || !nextCursor
-      ? { scan_cursor: null, scan_mode: null }
-      : { scan_cursor: nextCursor, scan_mode: mode };
+    let scan = { scan_cursor: null, scan_mode: null };
+    if (mode === "recheck" && !complete && nextCursor && Date.parse(nextCursor) < watermarkMs) {
+      scan = { scan_cursor: nextCursor, scan_mode: "recheck" };
+    } else if (mode === "incremental" && !complete) {
+      scan = { scan_cursor: null, scan_mode: "partial" };
+    }
     const r = await deps.saveScan(scan);
     if (failed(r)) warn({ event: "fax_staff_sync", warn: "scan_save_failed" });
   }
@@ -417,20 +480,32 @@ async function runLocked(deps, { log, warn, nowMs }) {
     }
   }
 
-  // 빈 칸 채우기. 대상 팩스만, 오래된 것부터.
+  // 빈 칸 채우기. 이번 결과에 나온 팩스 가운데 cutoff 이후, 휴지통이 아닌 것만. 오래된 것부터.
+  // 후보 목록에 없던 팩스(반복 확인에서 뺀 팩스 등)도 결과가 새로 나오면 빈 칸만 채운다.
+  const targets = new Map();
+  for (const fax of candidates) targets.set(String(fax.id), fax);
+  for (const [id, fax] of faxById) {
+    if (targets.has(id) || !fax || isTrash(fax)) continue;
+    if (!faxIsNewEnough(fax, cutoff)) continue;
+    if (!isBlank(fax.keyword) && !isBlank(fax.title)) continue;
+    targets.set(id, fax);
+  }
+  const ordered = [...targets.values()].sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
+
   let updated = 0;
   let saveErrors = 0;
   const checkedNow = [];
-  for (const fax of candidates) {
+  const answers = [];
+  const queryStartMs = sinceMs;
+  for (const fax of ordered) {
     const id = String(fax.id);
     const item = seen.get(id);
     const receivedMs = Date.parse(fax.received_at);
     if (!item) {
-      // 결과가 아직 없다.
-      // 끝까지 봤으면 이번 확인 대상은 확인한 것으로 남긴다(마지막 확인 시각 갱신).
-      // 이어서 보는 중이면, 이번 쪽이 지나간 구간(scan_cursor 앞)의 대상만 확인한 것으로 본다.
-      if (receivedMs < floorMs || !focusIds.has(id)) continue;
-      // 쪽이 남아 멈춘 실행에서는 결과에 없던 대상을 확인한 것으로 치지 않는다(ERP 결과는 갱신 시각 순).
+      // 결과가 이번 조회 구간에 없다.
+      // 조회 시작이 수신 시각보다 앞이고 끝까지 봤을 때만 확인한 것으로 남긴다.
+      if (!candidateIds.has(id)) continue;
+      if (receivedMs < floorMs || receivedMs < queryStartMs) continue;
       if (complete) checkedNow.push(id);
       continue;
     }
@@ -447,6 +522,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
       if (failed(r)) error = true;
       else wrote = true;
     }
+    let titleWrote = false;
     if (!error && deps.saveTitle && item.match === "matched") {
       const branch = deps.getBranchName && current.client_id ? await deps.getBranchName(current.client_id) : "";
       const title = buildFaxTitle(item, branch, patterns);
@@ -454,7 +530,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
       if (tPatch) {
         const r = await deps.saveTitle(id, { title: tPatch.title, title_auto: true });
         if (failed(r)) error = true;
-        else wrote = true;
+        else { wrote = true; titleWrote = true; }
       }
     }
     if (error) {
@@ -464,29 +540,51 @@ async function runLocked(deps, { log, warn, nowMs }) {
     }
     if (wrote) updated += 1;
     const stillKeywordEmpty = isBlank(current.keyword) && !(keyPatch && wrote);
-    const stillTitleEmpty = isBlank(current.title);
-    // 결과에 나왔지만 아직 빈 칸이 남은 팩스(담당자 없음 등)도 확인한 것으로 남긴다.
-    if ((stillKeywordEmpty || stillTitleEmpty) && receivedMs >= floorMs) checkedNow.push(id);
+    const stillTitleEmpty = isBlank(current.title) && !titleWrote;
+    // 결과에 나왔지만 아직 빈 칸이 남은 팩스(담당자 없음 등)도 확인한 것으로 남기고, ERP 답을 적어 둔다.
+    if ((stillKeywordEmpty || stillTitleEmpty) && receivedMs >= floorMs) {
+      checkedNow.push(id);
+      answers.push({
+        fax_id: id,
+        erp_match: String(item.match || "").slice(0, 20),
+        erp_doc_kind: String(item.doc_kind || "").slice(0, 80),
+        erp_staff_empty: !String(item.staff_name || "").trim(),
+      });
+    }
   }
 
   if (checkedNow.length && deps.markChecked) {
     const r = await deps.markChecked(checkedNow, iso(nowMs));
     if (failed(r)) warn({ event: "fax_staff_sync", warn: "mark_checked_failed" });
   }
+  if (answers.length && deps.saveErpAnswers) {
+    const r = await deps.saveErpAnswers(answers);
+    if (failed(r)) warn({ event: "fax_staff_sync", warn: "erp_answer_save_failed" });
+  }
 
-  // 체크포인트(since)는 기록용이다. 저장이 실패하면 옮기지 않는다.
-  if (!saveErrors && complete) {
-    const saved = await deps.saveCheckpoint({ since: iso(nowMs), cutoff });
+  // 조회 시작점(since)은 ERP next_since 로만 앞으로 간다. 저장이 실패하면 옮기지 않는다.
+  // 재확인이 도중에 멈췄으면 아직 since 앞을 보는 중이라 since 는 그대로 둔다.
+  let newSince = "";
+  if (!saveErrors) {
+    if (mode === "incremental" && reachedMs > watermarkMs) newSince = iso(reachedMs);
+    if (mode === "recheck" && complete && reachedMs > watermarkMs) newSince = iso(reachedMs);
+  }
+  if (newSince) {
+    const saved = await deps.saveCheckpoint({ since: newSince, cutoff });
     if (failed(saved)) warn({ event: "fax_staff_sync", warn: "checkpoint_save_failed" });
+  }
+  if (mode === "recheck" && deps.saveRecheckAt && !continueRecheck) {
+    const r = await deps.saveRecheckAt(iso(nowMs));
+    if (failed(r)) warn({ event: "fax_staff_sync", warn: "recheck_save_failed" });
   }
 
   const summary = {
     event: "fax_staff_sync",
     candidates: candidates.length,
     expired,
+    excluded,
     beyond_lookback: beyond,
     missing: missing.size,
-    due: focus.length,
     mode,
     erp_calls: calls,
     updated,
