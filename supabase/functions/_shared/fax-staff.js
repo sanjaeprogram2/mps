@@ -311,6 +311,15 @@ function decisionSubject(item) {
   return subject;
 }
 
+// ERP #339 가 정해 둔 주제(소음성난청, 난청, COPD, 근골격계)와 대표가 정한 보완 주제.
+const SUPPLEMENT_TOPICS = new Set([
+  "소음성난청", "난청", "COPD", "진폐", "근골격계",
+  "뇌심혈관", "정신질환", "직업성암", "추가상병", "재요양",
+]);
+function isSupplementTitleKind(kind, sub) {
+  return /보완\s*요청/.test(kind) || /보완\s*요청/.test(sub);
+}
+
 const GENERIC_DOC_KINDS = new Set(["", "기타", "기타 안내문", "안내문", "미분류", "알 수 없음"]);
 
 /**
@@ -327,6 +336,12 @@ export function buildBucheonFaxTitle(item, faxBranch) {
   const sub = String(item.doc_sub || "").trim();
   const examType = String(item.exam_type || "").trim();
   const join = (...bits) => bits.map((b) => String(b || "").trim()).filter(Boolean).join(" ");
+
+  // 보완요청으로 분류됐지만 특진·진찰요구 정보가 있으면 서로 맞지 않으므로 쓰지 않는다.
+  if (isSupplementTitleKind(kind, sub)) {
+    const present = (v) => v !== undefined && v !== null && !(typeof v === "string" && !v.trim());
+    if (present(item.exam_type) || present(item.exam_hospital)) return "";
+  }
 
   // 특진·진찰요구서
   if (examType) {
@@ -389,18 +404,19 @@ export function buildBucheonFaxTitle(item, faxBranch) {
     return join(who, decision, "결정통지서");
   }
 
-  // 보완요청: ERP #339 supplement_topic. 없으면 기존 doc_detail.
-  if (/보완\s*요청/.test(kind) || /보완\s*요청/.test(sub)) {
+  // 보완요청: 정해진 주제만 쓴다. ERP supplement_topic, 없으면 기존 doc_detail.
+  if (isSupplementTitleKind(kind, sub)) {
     const rawTopic = item.supplement_topic;
+    let topic = "";
     if (rawTopic !== undefined && rawTopic !== null && !(typeof rawTopic === "string" && !rawTopic.trim())) {
       if (typeof rawTopic !== "string") return "";
-      const topic = erpText(item, "supplement_topic").replace(/보완요청$/, "");
-      if (!/^[가-힣A-Za-z0-9·]+$/.test(topic) || topic.length > 30 || /^[0-9]+$/.test(topic)) return "";
-      return join(who, topic, "보완요청");
+      topic = erpText(item, "supplement_topic").replace(/보완요청$/, "");
+    } else {
+      topic = String(item.doc_detail || "").replace(/\s+/g, "").trim();
     }
-    const detail = String(item.doc_detail || "").replace(/\s+/g, "").trim();
-    if (!detail) return "";
-    return join(who, detail, "보완요청");
+    if (/^copd$/i.test(topic)) topic = "COPD";
+    if (!SUPPLEMENT_TOPICS.has(topic)) return "";
+    return join(who, topic, "보완요청");
   }
 
   // 그 밖의 문서: '{이름} {문서 종류}'
@@ -477,6 +493,10 @@ export function bucheonTitlePatch(fax, item, faxBranch, opts = {}) {
   }
   const next = buildBucheonFaxTitle(titleItem, faxBranch);
   if (!next || next === current) return null;
+  // ERP 가 특진 문서를 보완요청으로 잘못 분류하면 특진 정보도 비워서 보낸다.
+  // MPS 의 기존 문서명이 진찰요구서이면 보완요청으로 바꾸지 않는다.
+  if (["진찰요구서", "특별진찰요구서"].includes(compactCurrent) && item &&
+      isSupplementTitleKind(String(item.doc_kind || "").trim(), String(item.doc_sub || "").trim())) return null;
   if (item && hasNewDecisionFormat(item) && hasDecisionValues && compactCurrent === "본인부담치료비통지서" && !next.endsWith("본인부담치료비 결정통지서")) return null;
   return { title: next, title_auto: true, previous: current };
 }

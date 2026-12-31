@@ -499,3 +499,48 @@ describe("부천 문서명 규칙: ERP #339 추가 칸", () => {
     assert.deepEqual(h.calls.bucheonTitles.find((c) => c.id === "b").previous, "소견서");
   });
 });
+
+describe("부천 문서명 규칙: 보완요청 안전장치", () => {
+  const base = { match: "matched", victim_name: "홍길동", victim_branch: "부천지사", doc_branch: "부천지사", doc_kind: "보완요청" };
+  const build = (extra) => buildBucheonFaxTitle({ ...base, ...extra }, BRANCH);
+
+  it("정해진 보완 주제만 문서명으로 만든다", () => {
+    for (const topic of ["소음성난청", "난청", "COPD", "진폐", "근골격계", "뇌심혈관", "정신질환", "직업성암", "추가상병", "재요양"]) {
+      assert.equal(build({ supplement_topic: topic }), `홍길동 ${topic} 보완요청`);
+    }
+    assert.equal(build({ supplement_topic: "소음성 난청" }), "홍길동 소음성난청 보완요청");
+    assert.equal(build({ supplement_topic: "copd" }), "홍길동 COPD 보완요청");
+  });
+
+  it("주소나 진찰요청사항처럼 허용 목록에 없는 값은 쓰지 않는다", () => {
+    for (const topic of ["주소", "진찰요청사항", "50", "33", "01", "소음성난청확인", "constructor", "__proto__"]) {
+      assert.equal(build({ supplement_topic: topic }), "", topic);
+      assert.equal(build({ supplement_topic: topic, doc_detail: "소음성난청" }), "", topic);
+      assert.equal(build({ doc_detail: topic }), "", topic);
+    }
+    for (const [name, topic] of [["권희철", "주소"], ["정화", "진찰요청사항"]]) {
+      const item = { ...base, victim_name: name, supplement_topic: topic };
+      assert.equal(bucheonTitlePatch({ title: "" }, item, BRANCH, { manualColumn: true }), null);
+      assert.equal(bucheonTitlePatch({ title: "진찰요구서", title_auto: true }, item, BRANCH, { manualColumn: true }), null);
+    }
+  });
+
+  it("특진·진찰요구 정보가 있으면 보완요청 문서명을 만들지 않는다", () => {
+    const exam = { exam_type: "난청특진", exam_hospital: "부천우리병원", disease: "난청" };
+    for (const extra of [{ exam_type: exam.exam_type }, { exam_hospital: exam.exam_hospital }, exam]) {
+      assert.equal(build({ ...extra, supplement_topic: "소음성난청" }), "");
+      assert.equal(build({ ...extra, doc_detail: "소음성난청" }), "");
+      assert.equal(build({ ...extra, doc_kind: "", doc_sub: "보완요청", supplement_topic: "난청" }), "");
+    }
+    assert.equal(build({ ...exam, doc_kind: "특별진찰요구서" }), "홍길동 난청특진 부천우리병원");
+    assert.equal(build({ exam_type: "", exam_hospital: null, supplement_topic: "난청" }), "홍길동 난청 보완요청");
+  });
+
+  it("MPS 기존 문서명이 진찰요구서이면 허용된 주제라도 보완요청으로 바꾸지 않는다", () => {
+    const item = { ...base, supplement_topic: "소음성난청" };
+    for (const title of ["진찰요구서", "특별진찰요구서"]) {
+      assert.equal(bucheonTitlePatch({ title, title_auto: true }, item, BRANCH, { manualColumn: true }), null);
+    }
+    assert.equal(bucheonTitlePatch({ title: "자료보완요청", title_auto: true }, item, BRANCH, { manualColumn: true }).title, "홍길동 소음성난청 보완요청");
+  });
+});
