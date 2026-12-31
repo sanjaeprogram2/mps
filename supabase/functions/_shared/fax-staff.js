@@ -2,8 +2,10 @@
 
 import { signRawBody } from "./erp-forward.js";
 
-/** 한 번에 받는 ERP 결과 수. 예전 200보다 작게 둔다. */
-export const STAFF_RESULT_LIMIT = 50;
+/** 한 번에 받는 ERP 결과 수. ERP 는 결과마다 글 분석과 재해자 조회를 하므로 50보다 작게 둔다. */
+export const STAFF_RESULT_LIMIT = 15;
+/** 직전 ERP 호출이 타임아웃·오류로 끝났으면 다음 호출은 더 적게 받는다. */
+export const STAFF_RESULT_LIMIT_AFTER_ERROR = 8;
 /** ERP 결과 창구는 한 번에 최대 200건까지 준다. */
 export const STAFF_RESULT_MAX = 200;
 export const STAFF_RESULTS_PATH = "/api/intake/v1/fax/results";
@@ -34,6 +36,14 @@ export const NO_VICTIM_GRACE_MS = 2 * 60 * 60 * 1000;
 export const RECHECK_LOOKBACK_EVERY_MS = 60 * 60 * 1000;
 /** 재확인 시작점을 수신 시각보다 조금 앞에 둔다(ERP 는 updated_at > since 만 준다). */
 export const RECHECK_START_MARGIN_MS = 10 * 60 * 1000;
+/**
+ * 재확인은 지금부터 이 시간보다 앞으로 거슬러 올라가지 않는다.
+ * 오늘(12/31) 받은 빈 팩스 가운데 가장 오래된 것이 09:45 이고, 근무일 오후에 배포해도
+ * 그날 아침 팩스까지 덮도록 6시간으로 둔다. 12/30 오후 건(15:22)은 다음 날 아침에도 이 범위 밖이다.
+ */
+export const RECHECK_MAX_LOOKBACK_MS = 6 * 60 * 60 * 1000;
+/** 직전 ERP 호출이 실패했다는 표시. 기존 scan_mode 칸에 적어 새 칼럼 없이 다음 호출 limit 을 줄인다. */
+export const SCAN_MODE_ERP_ERROR = "erp_error";
 
 const NOTICE_RE = /(fax|팩스|펙스)\s*수신\s*알림|안내문/i;
 
@@ -332,9 +342,14 @@ async function runLocked(deps, { log, warn, nowMs }) {
   const inLookback = (f) => Date.parse(f.received_at) >= floorMs;
 
   // 지난 실행이 뒤로 돌아가 보는 재확인을 끝내지 못했으면 이어서 본다.
+  // 재확인은 지금부터 RECHECK_MAX_LOOKBACK 보다 앞으로 가지 않는다.
+  const recheckFloorMs = Math.max(floorMs, nowMs - RECHECK_MAX_LOOKBACK_MS);
   const savedCursor = checkpoint.scan_cursor ? Date.parse(checkpoint.scan_cursor) : NaN;
-  const continueRecheck = checkpoint.scan_mode === "recheck" && Number.isFinite(savedCursor)
-    && savedCursor >= floorMs && savedCursor < watermarkMs;
+  const savedMode = String(checkpoint.scan_mode || "");
+  const previousErpError = savedMode === SCAN_MODE_ERP_ERROR;
+  // 실패 표시(erp_error)가 있어도, 그 전에 이어보던 재확인 위치가 있으면 그 위치에서 이어 본다.
+  const continueRecheck = (savedMode === "recheck" || previousErpError) && Number.isFinite(savedCursor)
+    && savedCursor >= recheckFloorMs && savedCursor < watermarkMs;
 
   // 증분 조회가 놓쳤을 수 있는 후보: 받았지만 since 보다 먼저 ERP 에서 처리된 새 팩스,
   // 또는 결과에는 나왔지만 아직 담당자가 없는(matched, 담당자 있음) 팩스.
@@ -348,7 +363,10 @@ async function runLocked(deps, { log, warn, nowMs }) {
     const last = lastCheckMs(f);
     return Number.isFinite(last) && last <= recheckBefore && inLookback(f);
   });
+  // 수신이 재확인 범위보다 오래된 빈 건은 시작점을 끌어내리지 않는다.
+  // ERP 에서 나중에 다시 바뀌면 updated_at 이 새로워져 증분 조회(since 이후)에 나온다.
   const recheckPool = [...missedNew, ...pendingStaff]
+    .filter((f) => Date.parse(f.received_at) >= recheckFloorMs)
     .sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
   const lastRecheckMs = checkpoint.last_recheck_at ? Date.parse(checkpoint.last_recheck_at) : NaN;
   const recheckGapOk = !Number.isFinite(lastRecheckMs) || lastRecheckMs <= nowMs - RECHECK_LOOKBACK_EVERY_MS;
@@ -360,7 +378,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (continueRecheck) {
       sinceMs = savedCursor;
     } else {
-      sinceMs = Math.max(Date.parse(recheckPool[0].received_at) - RECHECK_START_MARGIN_MS, floorMs);
+      sinceMs = Math.max(Date.parse(recheckPool[0].received_at) - RECHECK_START_MARGIN_MS, recheckFloorMs);
     }
     if (sinceMs >= watermarkMs) {
       // 되돌아갈 필요가 없다. 증분 조회로 충분하다.
@@ -389,9 +407,23 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (failed(r)) warn({ event: "fax_staff_sync", warn: "backoff_save_failed" });
   };
 
+  // 타임아웃이면 ERP 가 next_since 를 주지 않는다. 이번 호출의 시작 위치를 남겨
+  // 다음 실행이 같은 쪽을 더 작은 limit 으로 다시 보게 한다. 앞으로 건너뛰지는 않는다.
+  const rememberErpError = async () => {
+    if (!deps.saveScan) return;
+    const scan = {
+      scan_cursor: mode === "recheck" ? cursor : null,
+      scan_mode: SCAN_MODE_ERP_ERROR,
+    };
+    const r = await deps.saveScan(scan);
+    if (failed(r)) warn({ event: "fax_staff_sync", warn: "scan_save_failed" });
+  };
+
   // 한 번도 조회하지 않은 후보가 50건을 넘는 백로그일 때만 최대 3회.
   const neverChecked = candidates.filter((f) => !Number.isFinite(lastCheckMs(f)) && inLookback(f));
   const maxCalls = neverChecked.length > BACKLOG_THRESHOLD ? BACKLOG_MAX_ERP_CALLS : MAX_ERP_CALLS_PER_RUN;
+  // 직전 호출이 실패했으면 한 번에 받는 수를 줄인다. 성공하면 아래 saveScan 이 표시를 지운다.
+  const resultLimit = previousErpError ? STAFF_RESULT_LIMIT_AFTER_ERROR : STAFF_RESULT_LIMIT;
 
   const candidateIds = new Set(candidates.map((f) => String(f.id)));
   const seen = new Map(); // id -> ERP item
@@ -404,24 +436,26 @@ async function runLocked(deps, { log, warn, nowMs }) {
 
   while (calls < maxCalls) {
     const ts = Math.floor(deps.nowMs() / 1000);
-    const signed = await signResultsQuery(deps.secret, ts, cursor, STAFF_RESULT_LIMIT);
+    const signed = await signResultsQuery(deps.secret, ts, cursor, resultLimit);
     let res;
     calls += 1;
     try {
-      res = await deps.getResults(resultsUrl(deps.intakeUrl, cursor, STAFF_RESULT_LIMIT), signed.signature);
+      res = await deps.getResults(resultsUrl(deps.intakeUrl, cursor, resultLimit), signed.signature);
     } catch (err) {
       const timeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
-      warn({ event: "fax_staff_sync", warn: timeout ? "erp_timeout" : "erp_network", erp_calls: calls });
+      warn({ event: "fax_staff_sync", warn: timeout ? "erp_timeout" : "erp_network", erp_calls: calls, since: cursor, limit: resultLimit, mode });
       await backoff();
+      await rememberErpError();
       return { ok: true, skipped: timeout ? "erp_timeout" : "network", updated: 0, erp_calls: calls };
     }
     if (!res || !res.ok) {
-      warn({ event: "fax_staff_sync", warn: `erp_http_${(res && res.status) || "error"}`, erp_calls: calls });
+      warn({ event: "fax_staff_sync", warn: `erp_http_${(res && res.status) || "error"}`, erp_calls: calls, since: cursor, limit: resultLimit, mode });
       await backoff();
+      await rememberErpError();
       return { ok: true, skipped: `http_${(res && res.status) || "error"}`, updated: 0, erp_calls: calls };
     }
     const body = res.body || {};
-    const items = Array.isArray(body.items) ? body.items.slice(0, STAFF_RESULT_LIMIT) : [];
+    const items = Array.isArray(body.items) ? body.items.slice(0, resultLimit) : [];
     for (const item of items) {
       if (!item || !item.mps_doc_id) continue;
       seen.set(String(item.mps_doc_id), item);
@@ -437,7 +471,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (!next) next = cursor;
     const nextMs = Date.parse(next);
     if (Number.isFinite(nextMs) && nextMs > reachedMs) reachedMs = nextMs;
-    if (items.length < STAFF_RESULT_LIMIT) {
+    if (items.length < resultLimit) {
       complete = true;
       break;
     }
