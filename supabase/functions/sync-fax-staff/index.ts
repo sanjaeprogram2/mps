@@ -17,6 +17,8 @@ function json(body: unknown, status = 200) {
 }
 
 const FAX_COLUMNS = "id,client_id,keyword,title,title_auto,title_learned,received_at,folder";
+const FAX_COLUMNS_STAFF = FAX_COLUMNS + ",staff_name,staff_name_manual,keyword_manual";
+const BUCHEON_CLIENT_NAME = "공정노무법인 부천지사";
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -118,16 +120,39 @@ Deno.serve(async (req) => {
           .eq("id", "default");
         return { error };
       },
+      getBucheonId: async () => {
+        const { data, error } = await sb.from("clients").select("id").eq("name", BUCHEON_CLIENT_NAME).maybeSingle();
+        if (error || !data) return "";
+        return String(data.id || "");
+      },
       listCandidates: async (cutoff: string) => {
-        const { data, error } = await sb.from("faxes")
-          .select(FAX_COLUMNS)
+        const bucheon = await sb.from("clients").select("id").eq("name", BUCHEON_CLIENT_NAME).maybeSingle();
+        const bucheonId = !bucheon.error && bucheon.data ? String(bucheon.data.id || "") : "";
+        let cols: string = FAX_COLUMNS_STAFF;
+        let filter = "keyword.is.null,keyword.eq.,title.is.null,title.eq.";
+        if (bucheonId) {
+          filter += ",and(client_id.eq." + bucheonId + ",staff_name_manual.eq.false,or(staff_name.is.null,staff_name.eq.))";
+        }
+        let { data, error } = await sb.from("faxes")
+          .select(cols)
           .gte("received_at", cutoff)
           .neq("folder", "trash")
-          .or("keyword.is.null,keyword.eq.,title.is.null,title.eq.")
+          .or(filter)
           .order("received_at", { ascending: true })
           .limit(500);
+        if (error) {
+          // 담당자 칸 마이그레이션 전이면 예전 조건으로만 본다.
+          cols = FAX_COLUMNS;
+          ({ data, error } = await sb.from("faxes")
+            .select(cols)
+            .gte("received_at", cutoff)
+            .neq("folder", "trash")
+            .or("keyword.is.null,keyword.eq.,title.is.null,title.eq.")
+            .order("received_at", { ascending: true })
+            .limit(500));
+        }
         if (error) return { error };
-        const rows = data || [];
+        const rows = ((data || []) as unknown) as Array<{ id: string }>;
         if (!rows.length) return { rows };
         const checks = await sb.from("fax_staff_checks").select("fax_id,first_checked_at,last_checked_at,erp_match,erp_doc_kind,erp_staff_empty,erp_answered_at").in("fax_id", rows.map((r: { id: string }) => r.id));
         if (checks.error) return { error: checks.error };
@@ -159,6 +184,8 @@ Deno.serve(async (req) => {
         return { ok: res.ok, status: res.status, body };
       },
       getFaxes: async (ids: string[]) => {
+        const staff = await sb.from("faxes").select(FAX_COLUMNS_STAFF).in("id", ids);
+        if (!staff.error) return { rows: staff.data || [] };
         const { data, error } = await sb.from("faxes").select(FAX_COLUMNS).in("id", ids);
         return error ? { error } : { rows: data || [] };
       },
@@ -182,8 +209,19 @@ Deno.serve(async (req) => {
         const { error } = await sb.from("title_patterns").upsert({ doc_kind: docKind, suffix, count });
         return { error };
       },
-      saveKeyword: async (id: string, patch: { keyword: string }) => {
-        const { error } = await sb.from("faxes").update(patch).eq("id", id).neq("folder", "trash").or("keyword.is.null,keyword.eq.");
+      saveKeyword: async (id: string, patch: { keyword: string }, opt?: { bucheon?: boolean }) => {
+        let query = sb.from("faxes").update(patch).eq("id", id).neq("folder", "trash").or("keyword.is.null,keyword.eq.");
+        if (opt && opt.bucheon) query = query.eq("keyword_manual", false);
+        const { error } = await query;
+        return { error };
+      },
+      saveStaffName: async (id: string, patch: { staff_name: string }) => {
+        const { error } = await sb.from("faxes")
+          .update(patch)
+          .eq("id", id)
+          .neq("folder", "trash")
+          .eq("staff_name_manual", false)
+          .or("staff_name.is.null,staff_name.eq.");
         return { error };
       },
       saveTitle: async (id: string, patch: { title: string; title_auto: boolean }) => {

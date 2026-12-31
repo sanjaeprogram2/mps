@@ -59,3 +59,22 @@ describe("팩스 목록 필터", () => {
     assert.equal(F.faxKindKey({ kind: "fax" }), "fax");
   });
 });
+
+describe("담당자 검색", () => {
+  it("부천 화면에서만 담당자 칸을 검색에 넣는다", () => {
+    const off = fakeQuery();
+    F.applyFaxFilters(off, { q: "박희빈" });
+    const offSearch = off.calls.find((c) => c[0] === "or" && c[1].includes("title.ilike"));
+    assert.equal(offSearch[1].includes("staff_name"), false);
+
+    const on = fakeQuery();
+    F.applyFaxFilters(on, { q: "박희빈", staffSearch: true });
+    const onSearch = on.calls.find((c) => c[0] === "or" && c[1].includes("title.ilike"));
+    assert.match(onSearch[1], /staff_name\.ilike\.%박희빈%/);
+  });
+
+  it("목록 칸에 staff_name 이 있고 file_data 는 없다", () => {
+    assert.equal(F.FAX_COLS.includes("staff_name"), true);
+    assert.equal(F.FAX_COLS.includes("file_data"), false);
+  });
+});

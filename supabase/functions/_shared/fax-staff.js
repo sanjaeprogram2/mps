@@ -172,6 +172,38 @@ export function keywordPatch(fax, staffName) {
   return { keyword: staff };
 }
 
+export const BUCHEON_CLIENT_NAME = "공정노무법인 부천지사";
+
+export function isBucheonFax(fax, bucheonId) {
+  return Boolean(bucheonId) && String(fax?.client_id || "") === String(bucheonId);
+}
+
+/** 부천 검색어에는 재해자 이름. 다른 지사 재해자면 이름 뒤에 (지사)를 붙인다. */
+export function victimKeywordPatch(fax, item, faxBranch) {
+  if (fax?.keyword_manual === true) return null;
+  const current = String(fax?.keyword || "").trim();
+  if (current) return null;
+  const name = displayVictimName(item, faxBranch);
+  if (!name) return null;
+  return { keyword: name };
+}
+
+/** 부천 담당자 칸. 비어 있고 직원이 손대지 않았을 때만. */
+export function staffNamePatch(fax, staffName) {
+  if (fax?.staff_name_manual === true) return null;
+  const staff = String(staffName || "").trim();
+  const current = String(fax?.staff_name || "").trim();
+  if (!staff || current) return null;
+  return { staff_name: staff };
+}
+
+export function faxNeedsFill(fax, bucheonId) {
+  if (isBlank(fax?.keyword) || isBlank(fax?.title)) return true;
+  if (!isBucheonFax(fax, bucheonId)) return false;
+  if (fax?.staff_name_manual === true) return false;
+  return isBlank(fax?.staff_name);
+}
+
 export function nextCheckpoint(body, fallback) {
   const next = body && body.next_since ? String(body.next_since) : "";
   if (next && Number.isFinite(Date.parse(next))) return next;
@@ -233,6 +265,10 @@ export async function syncStaffKeywords(deps) {
 }
 
 async function runLocked(deps, { log, warn, nowMs }) {
+  let bucheonId = "";
+  if (deps.getBucheonId) {
+    try { bucheonId = String(await deps.getBucheonId() || ""); } catch (_) { bucheonId = ""; }
+  }
   const checkpoint = await deps.getCheckpoint();
   if (!checkpoint || !checkpoint.cutoff) {
     const started = deps.nowIso();
@@ -258,7 +294,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
   for (const fax of listed.rows || []) {
     if (!fax || isTrash(fax)) continue;
     if (!faxIsNewEnough(fax, cutoff)) continue;
-    if (!isBlank(fax.keyword) && !isBlank(fax.title)) continue;
+    if (!faxNeedsFill(fax, bucheonId)) continue;
     const first = fax.first_checked_at ? Date.parse(fax.first_checked_at) : NaN;
     if (Number.isFinite(first) && first < giveUpBefore) {
       expired += 1;
@@ -487,7 +523,7 @@ async function runLocked(deps, { log, warn, nowMs }) {
   for (const [id, fax] of faxById) {
     if (targets.has(id) || !fax || isTrash(fax)) continue;
     if (!faxIsNewEnough(fax, cutoff)) continue;
-    if (!isBlank(fax.keyword) && !isBlank(fax.title)) continue;
+    if (!faxNeedsFill(fax, bucheonId)) continue;
     targets.set(id, fax);
   }
   const ordered = [...targets.values()].sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
@@ -516,11 +552,26 @@ async function runLocked(deps, { log, warn, nowMs }) {
 
     let wrote = false;
     let error = false;
-    const keyPatch = shouldApplyStaff(item) ? keywordPatch(current, item.staff_name) : null;
+    const bucheon = isBucheonFax(current, bucheonId);
+    let keyPatch = null;
+    let staffPatch = null;
+    let staffWrote = false;
+    if (bucheon) {
+      const branch = deps.getBranchName && current.client_id ? await deps.getBranchName(current.client_id) : "";
+      if (item.match === "matched") keyPatch = victimKeywordPatch(current, item, branch);
+      if (shouldApplyStaff(item)) staffPatch = staffNamePatch(current, item.staff_name);
+    } else {
+      keyPatch = shouldApplyStaff(item) ? keywordPatch(current, item.staff_name) : null;
+    }
     if (keyPatch && deps.saveKeyword) {
-      const r = await deps.saveKeyword(id, { keyword: keyPatch.keyword });
+      const r = await deps.saveKeyword(id, { keyword: keyPatch.keyword }, bucheon ? { bucheon: true } : undefined);
       if (failed(r)) error = true;
       else wrote = true;
+    }
+    if (!error && staffPatch && deps.saveStaffName) {
+      const r = await deps.saveStaffName(id, { staff_name: staffPatch.staff_name });
+      if (failed(r)) error = true;
+      else { wrote = true; staffWrote = true; }
     }
     let titleWrote = false;
     if (!error && deps.saveTitle && item.match === "matched") {
@@ -541,8 +592,9 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (wrote) updated += 1;
     const stillKeywordEmpty = isBlank(current.keyword) && !(keyPatch && wrote);
     const stillTitleEmpty = isBlank(current.title) && !titleWrote;
+    const stillStaffEmpty = bucheon && current.staff_name_manual !== true && isBlank(current.staff_name) && !staffWrote;
     // 결과에 나왔지만 아직 빈 칸이 남은 팩스(담당자 없음 등)도 확인한 것으로 남기고, ERP 답을 적어 둔다.
-    if ((stillKeywordEmpty || stillTitleEmpty) && receivedMs >= floorMs) {
+    if ((stillKeywordEmpty || stillTitleEmpty || stillStaffEmpty) && receivedMs >= floorMs) {
       checkedNow.push(id);
       answers.push({
         fax_id: id,
