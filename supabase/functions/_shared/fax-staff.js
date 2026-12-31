@@ -562,7 +562,17 @@ export async function syncStaffKeywords(deps) {
     locked = true;
   }
   try {
-    return await runLocked(deps, { log, warn, nowMs });
+    const result = await runLocked(deps, { log, warn, nowMs });
+    // 이름 조회는 이번 실행의 ERP 결과 조회가 오류 없이 끝났을 때만 한다.
+    if (deps.lookupVictims && result && result.ok && TITLE_NAME_LOOKUP_AFTER.has(String(result.skipped || ""))) {
+      try {
+        const extra = await lookupStaffByTitleName(deps, { log, warn });
+        return { ...result, ...extra };
+      } catch (_) {
+        warn({ event: "fax_staff_title_name", warn: "error" });
+      }
+    }
+    return result;
   } finally {
     if (locked && deps.releaseLock) {
       const rel = await deps.releaseLock();
@@ -1002,4 +1012,250 @@ async function runLocked(deps, { log, warn, nowMs }) {
   log(summary);
   const { event, ...rest } = summary;
   return { ok: true, skipped: "", ...rest };
+}
+
+// ---------------------------------------------------------------------------
+// 문서명 이름으로 담당자 찾기 (대표 승인 12/31).
+// ERP 가 재해자를 잇지 못한 팩스에서, 직원이 쓴 문서명 앞의 이름과 지사(지사 그룹)로
+// ERP 의 가벼운 읽기 창구를 불러 재해자가 정확히 한 명이면 빈 칸에만 담당자를 넣는다.
+// ---------------------------------------------------------------------------
+
+/** 한 실행에서 이름 조회 창구를 부르는 최대 횟수. */
+export const TITLE_NAME_LOOKUPS_PER_RUN = 5;
+/** 이름 조회를 한 팩스는 이 시간 동안 다시 조회하지 않는다(다시는 조회하지 않음). */
+export const TITLE_NAME_LOOKUP_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+export const VICTIM_LOOKUP_PATH = "/api/intake/v1/fax/victim-lookup";
+/** 이름 조회 창구가 아직 없을 때(404) 다시 확인하기까지 쉬는 시간. */
+export const VICTIM_LOOKUP_MISSING_TTL_MS = 6 * 60 * 60 * 1000;
+
+/** MPS clients.group_id 로 묶인 지사 그룹. 그룹이 없는 지사는 자기 지사만 본다. */
+export const BRANCH_GROUPS = [
+  ["금천", "남구로", "부평"],
+  ["노원", "시흥", "하남"],
+  ["금정", "안산"],
+];
+
+export function branchKey(name) {
+  return shortBranch(name).replace(/\s*지사$/, "").replace(/\s+/g, "").trim();
+}
+
+export function branchGroupOf(branch) {
+  const key = branchKey(branch);
+  if (!key) return [];
+  const group = BRANCH_GROUPS.find((g) => g.includes(key));
+  return group ? [...group] : [key];
+}
+
+const TITLE_DOC_WORDS = new Set([
+  "자격이력내역서", "노무제공내역서", "진찰요구서", "자료보완요청", "보완자료요청", "진료계획", "특진선택",
+  "노무사님", "의무기록지", "장해통지서", "승인통지서", "반려요청서", "마이데이터", "정보공개청구서",
+  "제증명발급신청서", "고용일용", "고용자격", "고용보험", "산재보험", "안내문", "공문", "팩스", "수신알림",
+  "판정서", "결정통지서", "통지서", "소견서", "진단서", "재특진", "특진", "보완요청", "선택확인서",
+]);
+
+/**
+ * 직원이 쓴 문서명 맨 앞의 이름.
+ * - 맨 앞 한글 덩어리가 2~3자일 때만 이름으로 본다. 뒤에 '님' 이 붙어도 된다.
+ * - '등 2명' 처럼 여러 명이면 쓰지 않는다.
+ * - 쉼표로 나뉜 부분마다 앞 이름이 서로 다르면 쓰지 않는다.
+ * 돌려주는 값: { name } 또는 null.
+ */
+export function extractTitleName(title) {
+  const t = String(title || "").trim();
+  if (!t) return null;
+  const boundary = "(?=$|[\\s(\\d,，、（]|[^\\s가-힣])";
+  const m = t.match(new RegExp("^([가-힣]+)" + boundary));
+  if (!m) return null;
+  let name = m[1];
+  if (name.endsWith("님") && name.length >= 3) name = name.slice(0, -1);
+  if (name.length < 2 || name.length > 3) return null;
+  if (TITLE_DOC_WORDS.has(name)) return null;
+  const rest = t.slice(m[0].length);
+  if (/^\s*등/.test(rest) || /등\s*\d+\s*명/.test(t)) return null;
+  const names = new Set([name]);
+  for (const part of t.split(/[,，、]/).slice(1)) {
+    const q = part.match(new RegExp("^\\s*([가-힣]+)" + boundary));
+    if (!q) continue;
+    let other = q[1];
+    if (other.endsWith("님")) other = other.slice(0, -1);
+    if (other.length < 2 || other.length > 3 || TITLE_DOC_WORDS.has(other)) continue;
+    names.add(other);
+  }
+  if (names.size > 1) return null;
+  return { name };
+}
+
+/** 직원이 쓴 문서명인지. 자동으로 붙지 않았거나(title_auto=false) 직원이 고쳤으면(title_manual) 직원이 쓴 것으로 본다. */
+export function isEmployeeTitle(fax) {
+  if (!String(fax?.title || "").trim()) return false;
+  return fax?.title_manual === true || fax?.title_auto === false;
+}
+
+/** ERP 가 재해자를 잇지 못한 팩스인지. 답을 받은 적이 없으면(ERP 에 문서 없음) 한 번 확인한 뒤부터 본다. */
+export function erpDidNotMatch(fax) {
+  const match = String(fax?.erp_match || "").trim();
+  if (match) return match !== "matched";
+  return Boolean(fax?.first_checked_at);
+}
+
+/** 이름 조회 대상인지. */
+export function titleNameLookupTarget(fax, bucheonId, nowMs) {
+  if (!fax || isTrash(fax)) return false;
+  if (!isEmployeeTitle(fax)) return false;
+  if (isNoticeDoc(fax)) return false;
+  if (!erpDidNotMatch(fax)) return false;
+  const looked = fax.title_name_lookup_at ? Date.parse(fax.title_name_lookup_at) : NaN;
+  if (Number.isFinite(looked) && nowMs - looked < TITLE_NAME_LOOKUP_TTL_MS) return false;
+  const bucheon = isBucheonFax(fax, bucheonId);
+  if (bucheon) {
+    if (fax.staff_name_manual === true) return false;
+    return isBlank(fax.staff_name);
+  }
+  if (fax.keyword_manual === true) return false;
+  return isBlank(fax.keyword);
+}
+
+export function victimLookupQuery(name, branch, group) {
+  const branches = (group && group.length ? group : [branchKey(branch)]).map(branchKey).filter(Boolean);
+  return `name=${encodeURIComponent(String(name || ""))}&branch=${encodeURIComponent(branchKey(branch))}&group=${encodeURIComponent(branches.join(","))}`;
+}
+
+export function victimLookupUrl(intakeUrl, query) {
+  const base = String(intakeUrl || "").replace(/\/api\/intake\/v1\/fax\/?$/, "").replace(/\/$/, "");
+  return `${base}${VICTIM_LOOKUP_PATH}?${query}`;
+}
+
+/**
+ * 조회 답에서 쓸 재해자. 정확히 한 명이고 담당자가 있을 때만.
+ * 답 형식: { result: "unique"|"ambiguous"|"none", victim_name, victim_branch, staff_name }
+ */
+export function uniqueLookupVictim(body) {
+  if (!body || body.result !== "unique") return null;
+  const name = String(body.victim_name || "").trim();
+  const staff = String(body.staff_name || "").trim();
+  if (!name || !staff) return null;
+  return { victim_name: name, victim_branch: String(body.victim_branch || "").trim(), staff_name: staff };
+}
+
+/**
+ * 이름 조회로 채울 칸.
+ * - 부천: 검색어 = 재해자 이름(다른 지사 재해자면 '이름(지사)'), 담당자 칸 = 담당자. 각각 빈 칸이고 직원이 손대지 않았을 때만.
+ * - 다른 지사: 검색어 = 담당자. 빈 칸이고 keyword_manual 이 아닐 때만.
+ */
+export function titleNamePatches(fax, victim, faxBranch, bucheonId) {
+  const out = { keyword: null, staff: null };
+  if (!victim) return out;
+  if (isBucheonFax(fax, bucheonId)) {
+    out.keyword = victimKeywordPatch(fax, { victim_name: victim.victim_name, victim_branch: victim.victim_branch }, faxBranch);
+    out.staff = staffNamePatch(fax, victim.staff_name);
+  } else if (fax?.keyword_manual !== true) {
+    out.keyword = keywordPatch(fax, victim.staff_name);
+  }
+  return out;
+}
+
+/** 이름 조회를 이어서 해도 되는 이번 실행 결과. ERP 오류·backoff·잠금 실패 뒤에는 하지 않는다. */
+const TITLE_NAME_LOOKUP_AFTER = new Set(["", "no_candidates"]);
+
+async function lookupStaffByTitleName(deps, { log, warn }) {
+  const none = { title_name_lookups: 0, title_name_updated: 0 };
+  if (!deps.secret || !deps.intakeUrl || !deps.listTitleNameCandidates) return none;
+  const nowMs = deps.nowMs();
+  let bucheonId = "";
+  if (deps.getBucheonId) {
+    try { bucheonId = String(await deps.getBucheonId() || ""); } catch (_) { bucheonId = ""; }
+  }
+  const checkpoint = await deps.getCheckpoint();
+  if (!checkpoint || !checkpoint.cutoff) return none;
+  const backoffMs = checkpoint.backoff_until ? Date.parse(checkpoint.backoff_until) : NaN;
+  if (Number.isFinite(backoffMs) && backoffMs > nowMs) return none;
+  if (deps.getTitleNameLookupState) {
+    const st = await deps.getTitleNameLookupState();
+    if (st && st.missing) return { ...none, title_name_skipped: "lookup_api_missing" };
+  }
+  const listed = await deps.listTitleNameCandidates(checkpoint.cutoff);
+  if (failed(listed)) {
+    // 기록 칸(마이그레이션)이 아직 없으면 조회하지 않는다.
+    return { ...none, title_name_skipped: "not_ready" };
+  }
+  const giveUpBefore = nowMs - GIVE_UP_AFTER_MS;
+  const targets = [];
+  for (const fax of listed.rows || []) {
+    if (!faxIsNewEnough(fax, checkpoint.cutoff)) continue;
+    const first = fax.first_checked_at ? Date.parse(fax.first_checked_at) : NaN;
+    if (Number.isFinite(first) && first < giveUpBefore) continue;
+    if (!titleNameLookupTarget(fax, bucheonId, nowMs)) continue;
+    const extracted = extractTitleName(fax.title);
+    if (!extracted) continue;
+    targets.push({ fax, name: extracted.name });
+  }
+  targets.sort((a, b) => Date.parse(a.fax.received_at) - Date.parse(b.fax.received_at));
+  const batch = targets.slice(0, TITLE_NAME_LOOKUPS_PER_RUN);
+  let lookups = 0;
+  let updated = 0;
+  const branchCache = new Map();
+  const branchOf = async (clientId) => {
+    if (!clientId || !deps.getBranchName) return "";
+    if (!branchCache.has(clientId)) branchCache.set(clientId, String(await deps.getBranchName(clientId) || ""));
+    return branchCache.get(clientId);
+  };
+  for (const { fax, name } of batch) {
+    const id = String(fax.id);
+    const branch = await branchOf(fax.client_id);
+    const query = victimLookupQuery(name, branch, branchGroupOf(branch));
+    const ts = Math.floor(deps.nowMs() / 1000);
+    const signature = await signRawBody(deps.secret, ts, new TextEncoder().encode(query));
+    let res;
+    lookups += 1;
+    try {
+      res = await deps.lookupVictims(victimLookupUrl(deps.intakeUrl, query), signature);
+    } catch (err) {
+      const timeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
+      warn({ event: "fax_staff_title_name", warn: timeout ? "erp_timeout" : "erp_network", lookups });
+      if (deps.setBackoff) await deps.setBackoff(iso(nowMs + ERP_BACKOFF_MS));
+      return { title_name_lookups: lookups, title_name_updated: updated, title_name_skipped: timeout ? "erp_timeout" : "network" };
+    }
+    if (res && res.status === 404) {
+      // 창구가 아직 없다. 조용히 건너뛰고, 한동안 다시 부르지 않는다. 이 팩스는 조회한 것으로 남기지 않는다.
+      if (deps.saveTitleNameLookupMissing) await deps.saveTitleNameLookupMissing(iso(nowMs + VICTIM_LOOKUP_MISSING_TTL_MS));
+      log({ event: "fax_staff_title_name", skipped: "lookup_api_missing", lookups });
+      return { title_name_lookups: lookups, title_name_updated: updated, title_name_skipped: "lookup_api_missing" };
+    }
+    if (!res || !res.ok) {
+      warn({ event: "fax_staff_title_name", warn: `erp_http_${(res && res.status) || "error"}`, lookups });
+      if (deps.setBackoff) await deps.setBackoff(iso(nowMs + ERP_BACKOFF_MS));
+      return { title_name_lookups: lookups, title_name_updated: updated, title_name_skipped: `http_${(res && res.status) || "error"}` };
+    }
+    // 답을 받았으면 결과와 상관없이 이 팩스는 다시 조회하지 않는다.
+    if (deps.markTitleNameLookedUp) {
+      const mk = await deps.markTitleNameLookedUp(id, iso(nowMs));
+      if (failed(mk)) warn({ event: "fax_staff_title_name", warn: "mark_failed", fax_id: id });
+    }
+    const victim = uniqueLookupVictim(res.body);
+    if (!victim) continue;
+    // 저장 직전에 다시 읽어 그사이 직원이 쓴 값을 덮어쓰지 않는다.
+    let current = fax;
+    if (deps.getFaxes) {
+      const got = await deps.getFaxes([id]);
+      if (failed(got)) continue;
+      current = (got.rows || []).find((f) => String(f.id) === id);
+      if (!current || isTrash(current)) continue;
+    }
+    const patches = titleNamePatches(current, victim, branch, bucheonId);
+    const bucheon = isBucheonFax(current, bucheonId);
+    let wrote = false;
+    if (patches.keyword && deps.saveKeyword) {
+      const r = await deps.saveKeyword(id, { keyword: patches.keyword.keyword }, bucheon ? { bucheon: true } : undefined);
+      if (failed(r)) { warn({ event: "fax_staff_title_name", warn: "save_failed", fax_id: id }); continue; }
+      wrote = true;
+    }
+    if (patches.staff && deps.saveStaffName) {
+      const r = await deps.saveStaffName(id, { staff_name: patches.staff.staff_name });
+      if (failed(r)) { warn({ event: "fax_staff_title_name", warn: "save_failed", fax_id: id }); continue; }
+      wrote = true;
+    }
+    if (wrote) updated += 1;
+  }
+  log({ event: "fax_staff_title_name", targets: targets.length, lookups, updated });
+  return { title_name_lookups: lookups, title_name_updated: updated };
 }
