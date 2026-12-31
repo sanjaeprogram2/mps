@@ -85,6 +85,8 @@ function harness(opts = {}) {
   const now = opts.now || WED;
   const faxes = new Map((opts.faxes || []).map((f) => [f.id, { folder: "inbox", keyword: "", title: "", client_id: "c1", ...f }]));
   const checks = new Map(Object.entries(opts.checks || {}));
+  const lastChecks = new Map(Object.entries(opts.lastChecks || {}));
+  const state = { backoff: [], scan: [] };
   const calls = { erp: [], urls: [], keywords: [], titles: [], learned: [], patterns: [], marked: [], logs: [], warns: [], lock: 0, unlock: 0, checkpoint: [] };
   let checkpoint = opts.checkpoint === undefined
     ? { since: "2026-12-30T00:00:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 2 }
@@ -105,7 +107,7 @@ function harness(opts = {}) {
     listCandidates: async (cutoff) => ({
       rows: [...faxes.values()]
         .filter((f) => Date.parse(f.received_at) >= Date.parse(cutoff))
-        .map((f) => ({ ...f, first_checked_at: checks.get(f.id) || null })),
+        .map((f) => ({ ...f, first_checked_at: checks.get(f.id) || null, last_checked_at: lastChecks.get(f.id) || null })),
     }),
     getResults: async (url) => {
       calls.urls.push(url);
@@ -137,9 +139,18 @@ function harness(opts = {}) {
       calls.titles.push({ id, patch });
       return {};
     },
-    markChecked: async (ids, at) => { for (const id of ids) { if (!checks.has(id)) checks.set(id, at); calls.marked.push(...ids); } return {}; },
+    markChecked: async (ids, at) => {
+      for (const id of ids) {
+        if (!checks.has(id)) checks.set(id, at);
+        lastChecks.set(id, at);
+        calls.marked.push(id);
+      }
+      return {};
+    },
+    setBackoff: async (until) => { state.backoff.push(until); checkpoint = { ...checkpoint, backoff_until: until }; return {}; },
+    saveScan: async (scan) => { state.scan.push(scan); checkpoint = { ...checkpoint, ...scan }; return {}; },
   };
-  return { deps, calls, faxes, checks, get checkpoint() { return checkpoint; } };
+  return { deps, calls, faxes, checks, lastChecks, state, get checkpoint() { return checkpoint; } };
 }
 
 const matched = (id, extra = {}) => ({ mps_doc_id: id, match: "matched", staff_name: "안재훈", victim_name: "박영남", doc_kind: "소견서", updated_at: "2026-12-30T00:30:00Z", ...extra });
@@ -316,7 +327,7 @@ describe("결과 동기화", () => {
     assert.equal(h.faxes.get("b").keyword, "안재훈");
   });
 
-  it("결과가 50건이라 다음 쪽이 있으면 이어서 보되 호출 수에 상한을 둔다", async () => {
+  it("결과가 50건으로 꽉 차도 후보가 50건 이하이면 한 번만 부르고, 다음 실행에서 다음 쪽을 이어서 본다", async () => {
     const full = Array.from({ length: 50 }, (_, i) => matched("x" + i));
     const h = harness({
       faxes: [{ id: "late", received_at: "2026-12-30T00:10:00Z" }],
@@ -325,9 +336,14 @@ describe("결과 동기화", () => {
         { items: [matched("late")], next_since: "2026-12-30T00:30:00Z" },
       ],
     });
+    const r1 = await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(r1.partial, true);
+    assert.equal(h.checkpoint.scan_cursor, "2026-12-30T00:20:00Z");
+    assert.equal(h.checks.has("late"), false);
     await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 2);
-    assert.match(h.calls.urls[1], /since=2026-12-30T00%3A20%3A00Z/);
+    assert.match(h.calls.urls[1], /since=2026-12-30T00%3A20%3A00/);
     assert.equal(h.faxes.get("late").keyword, "안재훈");
   });
 });
@@ -345,8 +361,8 @@ describe("ERP since 한도와 긴 연휴", () => {
       items: [matched("tue")],
     });
     const r = await syncStaffKeywords(h.deps);
-    // 한도 시작 = 실행 시각 - 2일 + 1시간 = 2027-02-08T01:00Z
-    assert.match(h.calls.urls[0], /since=2027-02-08T01%3A00%3A00.000Z/);
+    // 한도 밖(fri)은 이번 확인 대상에서 빠지므로 since 는 한도 안의 tue 수신 시각이다.
+    assert.match(h.calls.urls[0], /since=2027-02-09T02%3A00%3A00.000Z/);
     assert.equal(r.beyond_lookback, 1);
     assert.equal(h.faxes.get("tue").keyword, "안재훈");
     assert.equal(h.checks.has("fri"), false);
@@ -391,5 +407,108 @@ describe("ERP since 한도와 긴 연휴", () => {
     await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
     assert.equal(h.checks.get("fri"), "2027-01-11T00:00:00.000Z");
+  });
+});
+
+describe("ERP 호출 줄이기", () => {
+  const oldBlank = { id: "old", received_at: "2026-12-30T00:05:00Z", first: "2026-12-30T00:50:00Z" };
+
+  it("결과가 없던 후보는 15분 안에 다시 묻지 않는다", async () => {
+    const h = harness({
+      faxes: [{ id: "old", received_at: oldBlank.received_at }],
+      checks: { old: "2026-12-30T00:50:00Z" },
+      lastChecks: { old: "2026-12-30T00:50:00Z" },
+      items: [],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "recheck_wait");
+    assert.equal(h.calls.urls.length, 0);
+  });
+
+  it("마지막 확인 뒤 15분이 지나면 다시 한 번 확인한다", async () => {
+    const h = harness({
+      faxes: [{ id: "old", received_at: oldBlank.received_at }],
+      checks: { old: "2026-12-30T00:40:00Z" },
+      lastChecks: { old: "2026-12-30T00:45:00Z" },
+      items: [],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(h.lastChecks.get("old"), WED);
+    assert.equal(h.checks.get("old"), "2026-12-30T00:40:00Z");
+  });
+
+  it("새 후보가 있으면 15분 안이라도 부르고, since 는 새 후보의 수신 시각이다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "old", received_at: "2026-12-30T00:05:00Z" },
+        { id: "fresh", received_at: "2026-12-30T00:55:00Z" },
+      ],
+      checks: { old: "2026-12-30T00:58:00Z" },
+      lastChecks: { old: "2026-12-30T00:58:00Z" },
+      items: [matched("fresh")],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A55%3A00.000Z/);
+    assert.equal(h.faxes.get("fresh").keyword, "안재훈");
+  });
+
+  it("ERP 타임아웃이 나면 10분 쉬는 시각을 남기고, 그동안 ERP 를 부르지 않는다", async () => {
+    const err = new Error("timed out");
+    err.name = "TimeoutError";
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], erpThrow: err });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.skipped, "erp_timeout");
+    assert.deepEqual(h.state.backoff, ["2026-12-30T01:10:00.000Z"]);
+    const r2 = await syncStaffKeywords(h.deps);
+    assert.equal(r2.skipped, "backoff");
+    assert.equal(h.calls.urls.length, 1);
+  });
+
+  it("ERP 오류 응답도 쉬는 시각을 남긴다", async () => {
+    const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], erpStatus: 503 });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.state.backoff.length, 1);
+  });
+
+  it("쉬는 시각이 지났으면 다시 부른다", async () => {
+    const h = harness({
+      checkpoint: { since: WED, cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7, backoff_until: "2026-12-30T00:59:00Z" },
+      faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }],
+      items: [matched("a")],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(h.faxes.get("a").keyword, "안재훈");
+  });
+
+  it("한 번도 조회하지 않은 후보가 50건을 넘으면 한 실행에 최대 3번까지 부른다", async () => {
+    const faxes = Array.from({ length: 51 }, (_, i) => ({ id: "n" + i, received_at: "2026-12-30T00:10:00Z" }));
+    const full = Array.from({ length: 50 }, (_, i) => matched("x" + i));
+    const h = harness({
+      faxes,
+      pages: [
+        { items: full, next_since: "2026-12-30T00:20:00Z" },
+        { items: full, next_since: "2026-12-30T00:30:00Z" },
+        { items: full, next_since: "2026-12-30T00:40:00Z" },
+        { items: full, next_since: "2026-12-30T00:50:00Z" },
+      ],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 3);
+  });
+
+  it("후보가 아닌 결과 때문에 쪽이 꽉 차도 후보 50건 이하이면 다음 쪽을 읽지 않는다", async () => {
+    const full = Array.from({ length: 50 }, (_, i) => matched("x" + i));
+    const h = harness({
+      faxes: [
+        { id: "a", received_at: "2026-12-30T00:10:00Z" },
+        { id: "b", received_at: "2026-12-30T00:11:00Z" },
+      ],
+      pages: [{ items: full, next_since: "2026-12-30T00:20:00Z" }],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.calls.urls.length, 1);
   });
 });

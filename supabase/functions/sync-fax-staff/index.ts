@@ -83,9 +83,14 @@ Deno.serve(async (req) => {
         return { error };
       },
       getCheckpoint: async () => {
-        const { data, error } = await sb.from("fax_staff_sync").select("since,cutoff,erp_lookback_days").eq("id", "default").maybeSingle();
+        const { data, error } = await sb.from("fax_staff_sync")
+          .select("since,cutoff,erp_lookback_days,backoff_until,scan_cursor,scan_mode")
+          .eq("id", "default").maybeSingle();
         if (error || !data) return null;
-        return { since: data.since, cutoff: data.cutoff, erp_lookback_days: data.erp_lookback_days };
+        return {
+          since: data.since, cutoff: data.cutoff, erp_lookback_days: data.erp_lookback_days,
+          backoff_until: data.backoff_until, scan_cursor: data.scan_cursor, scan_mode: data.scan_mode,
+        };
       },
       saveCheckpoint: async (row: { since: string; cutoff: string }) => {
         // 잠금(running_since)을 건드리지 않도록 있는 행은 update 만 한다.
@@ -96,6 +101,16 @@ Deno.serve(async (req) => {
         if (upd.error) return { error: upd.error };
         if (upd.data && upd.data.length) return { error: null };
         const { error } = await sb.from("fax_staff_sync").insert({ id: "default", since: row.since, cutoff: row.cutoff });
+        return { error };
+      },
+      setBackoff: async (until: string) => {
+        const { error } = await sb.from("fax_staff_sync").update({ backoff_until: until }).eq("id", "default");
+        return { error };
+      },
+      saveScan: async (scan: { scan_cursor: string | null; scan_mode: string | null }) => {
+        const { error } = await sb.from("fax_staff_sync")
+          .update({ scan_cursor: scan.scan_cursor, scan_mode: scan.scan_mode })
+          .eq("id", "default");
         return { error };
       },
       listCandidates: async (cutoff: string) => {
@@ -109,10 +124,15 @@ Deno.serve(async (req) => {
         if (error) return { error };
         const rows = data || [];
         if (!rows.length) return { rows };
-        const checks = await sb.from("fax_staff_checks").select("fax_id,first_checked_at").in("fax_id", rows.map((r: { id: string }) => r.id));
+        const checks = await sb.from("fax_staff_checks").select("fax_id,first_checked_at,last_checked_at").in("fax_id", rows.map((r: { id: string }) => r.id));
         if (checks.error) return { error: checks.error };
-        const first = new Map((checks.data || []).map((c: { fax_id: string; first_checked_at: string }) => [String(c.fax_id), c.first_checked_at]));
-        return { rows: rows.map((r: { id: string }) => ({ ...r, first_checked_at: first.get(String(r.id)) || null })) };
+        const byId = new Map((checks.data || []).map((c: { fax_id: string; first_checked_at: string; last_checked_at: string | null }) => [String(c.fax_id), c]));
+        return {
+          rows: rows.map((r: { id: string }) => {
+            const c = byId.get(String(r.id));
+            return { ...r, first_checked_at: c?.first_checked_at || null, last_checked_at: c?.last_checked_at || null };
+          }),
+        };
       },
       getResults: async (target: string, signature: string) => {
         const res = await fetch(target, {
@@ -157,10 +177,13 @@ Deno.serve(async (req) => {
         return { error };
       },
       markChecked: async (ids: string[], at: string) => {
-        const { error } = await sb.from("fax_staff_checks").upsert(
+        // 처음 조회 시각(24시간 규칙)은 처음 한 번만 남기고, 마지막 확인 시각은 매번 갱신한다.
+        const ins = await sb.from("fax_staff_checks").upsert(
           ids.map((id) => ({ fax_id: id, first_checked_at: at })),
           { onConflict: "fax_id", ignoreDuplicates: true },
         );
+        if (ins.error) return { error: ins.error };
+        const { error } = await sb.from("fax_staff_checks").update({ last_checked_at: at }).in("fax_id", ids);
         return { error };
       },
     });

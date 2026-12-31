@@ -13,8 +13,15 @@ export const ERP_TIMEOUT_MS = 5000;
 export const DEFAULT_ERP_LOOKBACK_DAYS = 2;
 /** 한도 경계에 걸리지 않도록 두는 여유(밀리초). */
 export const LOOKBACK_MARGIN_MS = 60 * 60 * 1000;
-/** 한 실행에서 ERP 를 부르는 최대 횟수(오래된 구간을 나눠 볼 때와 다음 쪽을 볼 때). */
-export const MAX_ERP_CALLS_PER_RUN = 6;
+/** 한 실행에서 ERP 를 부르는 기본 최대 횟수. */
+export const MAX_ERP_CALLS_PER_RUN = 1;
+/** 한 번도 조회하지 않은 후보가 이보다 많을 때(주말 뒤 등)만 한 실행에 여러 번 부른다. */
+export const BACKLOG_THRESHOLD = 50;
+export const BACKLOG_MAX_ERP_CALLS = 3;
+/** 결과가 없던 후보를 다시 확인하기까지 두는 최소 간격. */
+export const RECHECK_INTERVAL_MS = 15 * 60 * 1000;
+/** ERP 타임아웃·오류 뒤 ERP 를 부르지 않는 시간. */
+export const ERP_BACKOFF_MS = 10 * 60 * 1000;
 /** 결과가 없는 팩스를 처음 조회한 뒤 이 시간이 지나면 대상에서 뺀다. */
 export const GIVE_UP_AFTER_MS = 24 * 60 * 60 * 1000;
 /** 잠금이 이보다 오래되면 죽은 실행으로 보고 새로 잡는다. */
@@ -235,22 +242,78 @@ async function runLocked(deps, { log, warn, nowMs }) {
   const floorMs = nowMs - lookbackDays * 24 * 60 * 60 * 1000 + LOOKBACK_MARGIN_MS;
 
   candidates.sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
-  const oldestMs = Date.parse(candidates[0].received_at);
-  // 평소에는 대상 중 가장 오래된 수신 시각부터 한 번 부른다.
-  // 그 시각이 ERP 한도보다 오래되면 한도 안에서 볼 수 있는 가장 오래된 구간부터 본다.
-  // (ERP 는 since 가 한도보다 오래되면 조용히 한도로 올린다. until 은 지원하지 않는다.)
-  let sinceMs = Math.max(oldestMs, floorMs);
   const beyond = candidates.filter((f) => Date.parse(f.received_at) < floorMs).length;
 
-  const targets = new Map(candidates.map((f) => [String(f.id), f]));
+  // 4. 이번에 ERP 에 물어볼 후보를 고른다.
+  //    - 한 번도 조회하지 않은 후보(조회 가능한 구간 안)가 있으면 그것들만 본다. 새 팩스가 since 를 끌고 가지 않게.
+  //    - 없으면 마지막 확인 뒤 15분이 지난 후보만 본다.
+  //    - 둘 다 없으면 ERP 를 부르지 않는다.
+  const lastCheckMs = (f) => {
+    const last = f.last_checked_at ? Date.parse(f.last_checked_at) : NaN;
+    if (Number.isFinite(last)) return last;
+    const first = f.first_checked_at ? Date.parse(f.first_checked_at) : NaN;
+    return Number.isFinite(first) ? first : NaN;
+  };
+  const inLookback = (f) => Date.parse(f.received_at) >= floorMs;
+  const neverChecked = candidates.filter((f) => !Number.isFinite(lastCheckMs(f)) && inLookback(f));
+  let mode = "";
+  let focus = [];
+  if (neverChecked.length) {
+    mode = "new";
+    focus = neverChecked;
+  } else {
+    const recheckBefore = nowMs - RECHECK_INTERVAL_MS;
+    focus = candidates.filter((f) => {
+      const last = lastCheckMs(f);
+      return Number.isFinite(last) && last <= recheckBefore && inLookback(f);
+    });
+    if (focus.length) mode = "recheck";
+  }
+  if (!focus.length) {
+    log({ event: "fax_staff_sync", candidates: candidates.length, expired, beyond_lookback: beyond, erp_calls: 0, updated: 0 });
+    return {
+      ok: true, skipped: "recheck_wait", updated: 0, candidates: candidates.length, expired,
+      beyond_lookback: beyond, erp_calls: 0,
+    };
+  }
+
+  // 5. 직전 ERP 타임아웃·오류 뒤 쉬는 시간이면 ERP 를 부르지 않는다.
+  const backoffMs = checkpoint.backoff_until ? Date.parse(checkpoint.backoff_until) : NaN;
+  if (Number.isFinite(backoffMs) && backoffMs > nowMs) {
+    log({ event: "fax_staff_sync", candidates: candidates.length, due: focus.length, erp_calls: 0, updated: 0, skipped: "backoff" });
+    return { ok: true, skipped: "backoff", updated: 0, candidates: candidates.length, due: focus.length, erp_calls: 0 };
+  }
+
+  const backoff = async () => {
+    if (!deps.setBackoff) return;
+    const r = await deps.setBackoff(iso(nowMs + ERP_BACKOFF_MS));
+    if (failed(r)) warn({ event: "fax_staff_sync", warn: "backoff_save_failed" });
+  };
+
+  // since = 이번 호출로 확인할 후보 중 가장 오래된 수신 시각.
+  // 지난 실행이 한 쪽만 보고 멈췄으면 그다음 쪽(scan_cursor)부터 이어서 본다.
+  const oldestMs = Date.parse(focus[0].received_at);
+  let sinceMs = Math.max(oldestMs, floorMs);
+  const savedCursor = checkpoint.scan_cursor ? Date.parse(checkpoint.scan_cursor) : NaN;
+  if (
+    checkpoint.scan_mode === mode && Number.isFinite(savedCursor)
+    && savedCursor > sinceMs && savedCursor <= nowMs
+  ) {
+    sinceMs = savedCursor;
+  }
+
+  // 한 번도 조회하지 않은 후보가 50건을 넘는 백로그일 때만 최대 3회.
+  const maxCalls = neverChecked.length > BACKLOG_THRESHOLD ? BACKLOG_MAX_ERP_CALLS : MAX_ERP_CALLS_PER_RUN;
+
+  const focusIds = new Set(focus.map((f) => String(f.id)));
   const seen = new Map(); // id -> ERP item
   const missing = new Set();
   let calls = 0;
   let complete = false; // 조회 구간을 끝까지 봤는지
   let cursor = iso(sinceMs);
-  let coveredUntil = sinceMs;
+  let nextCursor = "";
 
-  while (calls < MAX_ERP_CALLS_PER_RUN) {
+  while (calls < maxCalls) {
     const ts = Math.floor(deps.nowMs() / 1000);
     const signed = await signResultsQuery(deps.secret, ts, cursor, STAFF_RESULT_LIMIT);
     let res;
@@ -260,10 +323,12 @@ async function runLocked(deps, { log, warn, nowMs }) {
     } catch (err) {
       const timeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
       warn({ event: "fax_staff_sync", warn: timeout ? "erp_timeout" : "erp_network", erp_calls: calls });
+      await backoff();
       return { ok: true, skipped: timeout ? "erp_timeout" : "network", updated: 0, erp_calls: calls };
     }
     if (!res || !res.ok) {
       warn({ event: "fax_staff_sync", warn: `erp_http_${(res && res.status) || "error"}`, erp_calls: calls });
+      await backoff();
       return { ok: true, skipped: `http_${(res && res.status) || "error"}`, updated: 0, erp_calls: calls };
     }
     const body = res.body || {};
@@ -276,23 +341,32 @@ async function runLocked(deps, { log, warn, nowMs }) {
     const nextMs = Date.parse(next);
     if (items.length < STAFF_RESULT_LIMIT) {
       complete = true;
-      coveredUntil = nowMs;
       break;
     }
     if (!Number.isFinite(nextMs) || nextMs <= Date.parse(cursor)) {
       // 더 나아가지 못하면 여기서 멈춘다. 못 본 대상은 조회한 것으로 치지 않는다.
       break;
     }
-    coveredUntil = nextMs;
     cursor = next;
-    // 남은 대상이 모두 결과에 나왔으면 더 부르지 않는다.
+    nextCursor = next;
+    // 이번 확인 대상이 모두 결과에 나왔으면 더 부르지 않는다.
     let pending = false;
-    for (const id of targets.keys()) if (!seen.has(id)) pending = true;
+    for (const id of focusIds) if (!seen.has(id)) pending = true;
     if (!pending) {
       complete = true;
       break;
     }
   }
+
+  // 쪽이 꽉 차서 멈췄으면 다음 실행이 이어서 보도록 위치를 남긴다. 끝까지 봤으면 지운다.
+  if (deps.saveScan) {
+    const scan = complete || !nextCursor
+      ? { scan_cursor: null, scan_mode: null }
+      : { scan_cursor: nextCursor, scan_mode: mode };
+    const r = await deps.saveScan(scan);
+    if (failed(r)) warn({ event: "fax_staff_sync", warn: "scan_save_failed" });
+  }
+  const partial = !complete;
 
   // 결과에 나온 팩스를 한 번에 읽는다(건별 조회 없음).
   const ids = [...seen.keys()];
@@ -352,8 +426,12 @@ async function runLocked(deps, { log, warn, nowMs }) {
     const item = seen.get(id);
     const receivedMs = Date.parse(fax.received_at);
     if (!item) {
-      // 결과가 아직 없다. 끝까지 본 실행에서, 조회할 수 있었던 구간 안의 팩스만 처음 조회 시각을 남긴다.
-      if (complete && receivedMs >= floorMs && !fax.first_checked_at) checkedNow.push(id);
+      // 결과가 아직 없다.
+      // 끝까지 봤으면 이번 확인 대상은 확인한 것으로 남긴다(마지막 확인 시각 갱신).
+      // 이어서 보는 중이면, 이번 쪽이 지나간 구간(scan_cursor 앞)의 대상만 확인한 것으로 본다.
+      if (receivedMs < floorMs || !focusIds.has(id)) continue;
+      // 쪽이 남아 멈춘 실행에서는 결과에 없던 대상을 확인한 것으로 치지 않는다(ERP 결과는 갱신 시각 순).
+      if (complete) checkedNow.push(id);
       continue;
     }
     if (missing.has(id)) continue; // 완전 삭제 등. 건너뛴다.
@@ -387,7 +465,8 @@ async function runLocked(deps, { log, warn, nowMs }) {
     if (wrote) updated += 1;
     const stillKeywordEmpty = isBlank(current.keyword) && !(keyPatch && wrote);
     const stillTitleEmpty = isBlank(current.title);
-    if ((stillKeywordEmpty || stillTitleEmpty) && complete && receivedMs >= floorMs && !fax.first_checked_at) checkedNow.push(id);
+    // 결과에 나왔지만 아직 빈 칸이 남은 팩스(담당자 없음 등)도 확인한 것으로 남긴다.
+    if ((stillKeywordEmpty || stillTitleEmpty) && receivedMs >= floorMs) checkedNow.push(id);
   }
 
   if (checkedNow.length && deps.markChecked) {
@@ -407,11 +486,14 @@ async function runLocked(deps, { log, warn, nowMs }) {
     expired,
     beyond_lookback: beyond,
     missing: missing.size,
+    due: focus.length,
+    mode,
     erp_calls: calls,
     updated,
     learned,
     save_errors: saveErrors,
     complete,
+    partial,
   };
   log(summary);
   const { event, ...rest } = summary;
