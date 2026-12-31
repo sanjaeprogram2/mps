@@ -1,7 +1,7 @@
 /* 팩스 수신함 목록 조회. 목록에는 file_data 를 넣지 않는다. */
 (function (root) {
   const FAX_PAGE = 50;
-  const FAX_COLS = "id,client_id,device_id,kind,from_number,pages,title,keyword,file_name,file_path,size_bytes,source,folder,is_read,received_at";
+  const FAX_COLS = "id,client_id,device_id,kind,from_number,pages,title,keyword,staff_name,file_name,file_path,size_bytes,source,folder,is_read,received_at";
   const FAX_COLS_MAIL = FAX_COLS + ",mail_from,mail_subject";
   const BILL_COLS = "id,device_id,month,mono,color,used_mono,used_color,over_mono,over_color,over_fee,base_fee,supply,first_reading";
 
@@ -47,7 +47,9 @@
     if (kind) q = q.or(kind);
     const s = cleanSearch(o.q);
     if (s) {
-      q = q.or(["title", "keyword", "from_number", "file_name", "mail_from", "mail_subject"].map((c) => c + ".ilike.%" + s + "%").join(","));
+      const cols = ["title", "keyword", "from_number", "file_name", "mail_from", "mail_subject"];
+      if (o.staffSearch) cols.splice(2, 0, "staff_name");
+      q = q.or(cols.map((c) => c + ".ilike.%" + s + "%").join(","));
     }
     if (o.from) q = q.gte("received_at", dayStart(o.from));
     if (o.to) q = q.lte("received_at", dayEnd(o.to));

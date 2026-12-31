@@ -330,6 +330,9 @@ button.tn-cell:hover{border-color:#9DBAD6}
 .phead .r .n{margin-top:5px;font-size:13px;color:#A9C0E2}
 @media (max-width:560px){.phead .r{width:100%;text-align:left}}
 
+/* 부천 담당자 칸: 이름 3~4글자 */
+.faxtable th.fax-staff,.faxtable td.fax-staff{width:88px;max-width:96px}
+.faxtable td.fax-staff input[data-fax-staff]{width:78px;min-width:72px;max-width:84px;padding:5px 4px;display:block;margin:0 auto}
 </style>
 </head>
 <body>
@@ -439,6 +442,13 @@ S.faxUnread=0;
 S.faxUnreadBy={};
 S.faxUnassigned=0;
 let faxCols=FAX_COLS_MAIL;
+const FAX_COLS_BASE=FAX_COLS.replace(',staff_name','');
+const FAX_COLS_MAIL_BASE=FAX_COLS_MAIL.replace(',staff_name','');
+function dropStaffCols(){
+  if(faxCols===FAX_COLS_MAIL)faxCols=FAX_COLS_MAIL_BASE;
+  else if(faxCols===FAX_COLS)faxCols=FAX_COLS_BASE;
+  else if(faxCols===FAX_COLS_MAIL_BASE)faxCols=FAX_COLS_BASE;
+}
 
 function faxScope(){
   if(ui.mode!=='portal')return {clientId:null};
@@ -449,6 +459,7 @@ function faxScope(){
 function faxFilterOpt(extra){
   const sc=faxScope();
   return Object.assign({
+    staffSearch:staffColumnOn(),
     clientId:sc.clientId,
     folder:ui.faxFolder,
     kind:ui.faxKind||'',
@@ -460,7 +471,12 @@ function faxFilterOpt(extra){
 async function faxCount(opt){
   let query=sb.from('faxes').select('id',{count:'exact',head:true});
   query=FaxList.applyFaxFilters(query,opt);
-  const {count,error}=await query;
+  let {count,error}=await query;
+  if(error&&opt&&opt.staffSearch){
+    query=sb.from('faxes').select('id',{count:'exact',head:true});
+    query=FaxList.applyFaxFilters(query,Object.assign({},opt,{staffSearch:false}));
+    ({count,error}=await query);
+  }
   if(error)throw error;
   return count||0;
 }
@@ -475,6 +491,12 @@ async function faxPageRows(opt,page){
     query=FaxList.applyFaxFilters(query,opt);
     ({data,error}=await query);
   }
+  if(error&&String(faxCols).includes('staff_name')){
+    dropStaffCols();
+    query=sb.from('faxes').select(faxCols).order('received_at',{ascending:false}).range(range.from,range.to);
+    query=FaxList.applyFaxFilters(query,Object.assign({},opt,{staffSearch:false}));
+    ({data,error}=await query);
+  }
   if(error)throw error;
   return data||[];
 }
@@ -485,6 +507,10 @@ async function loadFaxIds(ids){
     let {data,error}=await sb.from('faxes').select(faxCols).in('id',chunk);
     if(error&&faxCols===FAX_COLS_MAIL){
       faxCols=FAX_COLS;
+      ({data,error}=await sb.from('faxes').select(faxCols).in('id',chunk));
+    }
+    if(error&&String(faxCols).includes('staff_name')){
+      dropStaffCols();
       ({data,error}=await sb.from('faxes').select(faxCols).in('id',chunk));
     }
     if(error)throw error;
@@ -534,7 +560,7 @@ async function loadFaxInbox(){
       return r;
     }).filter(Boolean)
       .filter(f=>!ui.faxKind||FaxList.faxKindKey(f)===ui.faxKind)
-      .filter(f=>!qtxt||[f.title,f.keyword,f.file_name,f.from_number,f.mail_from,f.mail_subject].some(v=>(v||'').includes(qtxt)))
+      .filter(f=>!qtxt||[f.title,f.keyword,staffColumnOn()?f.staff_name:'',f.file_name,f.from_number,f.mail_from,f.mail_subject].some(v=>(v||'').includes(qtxt)))
       .filter(f=>(!ui.faxFrom||String(f.received_at||'')>=FaxList.dayStart(ui.faxFrom))&&(!ui.faxTo||String(f.received_at||'')<=FaxList.dayEnd(ui.faxTo)))
       .sort((a,b)=>String(b.received_at||'').localeCompare(String(a.received_at||'')));
     S.faxMatch=rows.length;
@@ -906,6 +932,20 @@ const FOLDERS=[['inbox','받은 문서'],['archive','보관함'],['trash','휴�
 // RLS가 이미 걸러 주므로, S.clients 에 담긴 것이 곧 '내가 볼 수 있는 지사'다.
 const myBranches=()=>S.clients||[];
 const isGrouped=()=>!isAdmin()&&myBranches().length>1;
+const BUCHEON_NAME='공정노무법인 부천지사';
+const bucheonId=()=>{const c=(S.clients||[]).find(x=>x.name===BUCHEON_NAME);return c?c.id:''};
+const isBucheonFax=f=>!!bucheonId()&&String(f&&f.client_id||'')===String(bucheonId());
+function staffColumnOn(){
+  if(isAdmin()&&ui.mode==='admin')return true;
+  if(ui.mode!=='portal')return false;
+  if(isGrouped()&&ui.portalAll)return (S.clients||[]).some(c=>c.name===BUCHEON_NAME);
+  const cid=isAdmin()?(ui.portalClient||((S.clients||[])[0]||{}).id):(ui.portalClient||me.client_id);
+  const c=(S.clients||[]).find(x=>x.id===cid);
+  if(c)return c.name===BUCHEON_NAME;
+  const mine=(S.clients||[]).find(x=>x.id===me.client_id);
+  return !!(mine&&mine.name===BUCHEON_NAME);
+}
+
 const bshort=s=>String(s||'').replace(/^.*?(?=\S+지사)/,'').trim()||String(s||'');
 const bname=id=>{const c=(S.clients||[]).find(x=>x.id===id);return c?bshort(c.name):'다른 지사'};
 const newFax=id=>(S.faxUnreadBy&&S.faxUnreadBy[id])||0;
@@ -947,7 +987,7 @@ function faxBox(list,admin,opt){
   return `<div class="toolbar">
     <div class="mode" style="margin:0">${TABS.map(([k,nm])=>`<button data-act="fax-folder" data-v="${k}" aria-pressed="${ui.faxFolder===k}">${nm} ${cnt(k)}</button>`).join('')}</div>
     <div class="mode" style="margin:0">${[['','전체'],['fax','팩스'],['scan','스캔'],['email','메일'],['comwel','공단메일']].map(([k,nm])=>`<button data-act="fax-kind" data-v="${k}" aria-pressed="${(ui.faxKind||'')===k}">${nm}</button>`).join('')}</div>
-    <input id="faxQ" value="${esc(ui.faxQ||'')}" placeholder="문서명·검색어·발신번호 검색" style="flex:1;min-width:160px">
+    <input id="faxQ" value="${esc(ui.faxQ||'')}" placeholder="${staffColumnOn()?'문서명·검색어·담당자·발신번호 검색':'문서명·검색어·발신번호 검색'}" style="flex:1;min-width:160px">
     <input id="faxFrom" type="date" value="${esc(ui.faxFrom||'')}" aria-label="시작일">
     <input id="faxTo" type="date" value="${esc(ui.faxTo||'')}" aria-label="종료일">
     <button class="btn" data-act="fax-fetch">지금 확인</button>
@@ -967,7 +1007,7 @@ function faxBox(list,admin,opt){
     <span style="font-size:13px;color:var(--muted)">${n?n+'건 선택됨':'문서를 선택하세요'}</span></div>
   <div class="scroll"><table class="faxtable"><thead><tr>
     <th style="width:34px"><input type="checkbox" data-fax-all ${fil.length&&n===fil.length?'checked':''} aria-label="전체 선택"></th>
-    <th>구분</th>${showB?'<th>지사</th>':''}<th>발신자정보</th><th style="min-width:180px">문서명</th><th style="min-width:150px">검색어</th>
+    <th>구분</th>${showB?'<th>지사</th>':''}<th>발신자정보</th><th style="min-width:180px">문서명</th><th style="min-width:150px">검색어</th>${staffColumnOn()?'<th class="fax-staff">담당자</th>':''}
     <th>기능</th><th>크기(KB)</th><th>확장</th><th>수신한 날짜</th></tr></thead><tbody>
   ${fil.length?fil.map(f=>`<tr>
     <td><input type="checkbox" data-fax-sel="${f.id}" ${sel.has(f.id)?'checked':''} aria-label="선택"></td>
@@ -975,12 +1015,13 @@ function faxBox(list,admin,opt){
     ${showB?`<td style="white-space:nowrap">${esc(bname(f.client_id))}${f._fw?`<div style="font-size:11px;color:var(--muted)">→ ${esc(bname(f._fw.to_client))}</div>`:''}</td>`:''}
     <td>${esc(f.kind==='comwel'?(f.mail_from||f.from_number||'-'):(f.from_number||'-'))}</td>
     <td><input data-fax-title="${f.id}" value="${esc(f.title||'')}" placeholder="제목을 입력해 주세요"></td>
-    <td><input data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="담당자·거래처"></td>
+    <td><input data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="${staffColumnOn()&&isBucheonFax(f)?'재해자':'담당자·거래처'}"></td>
+    ${staffColumnOn()?`<td class="fax-staff">${isBucheonFax(f)?`<input data-fax-staff="${f.id}" value="${esc(f.staff_name||'')}" placeholder="담당자" aria-label="담당자">`:''}</td>`:''}
     <td style="white-space:nowrap">${(f.file_path||f.file_name)?`<button class="btn sm" data-act="fax-open" data-id="${f.id}">보기</button> <button class="btn sm" data-act="fax-down" data-id="${f.id}">저장</button>`:'-'}</td>
     <td class="num">${f.size_bytes?(f.size_bytes/1024).toFixed(1):'-'}</td>
     <td>${fext(f)||'-'}</td>
     <td style="white-space:nowrap">${dt(f.received_at)}</td></tr>`).join('')
-   :'<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:20px">문서가 없어요.</td></tr>'}
+   :`<tr><td colspan="${9+(showB?1:0)+(staffColumnOn()?1:0)}" style="text-align:center;color:var(--muted);padding:20px">문서가 없어요.</td></tr>`}
   </tbody></table></div>
   <div class="toolbar" style="margin-top:8px;justify-content:center">
     <span style="font-size:13px;color:var(--muted)">${q?`${nf(total)}건 찾음 · `:''}${nf(total)}건 중 ${total?nf(page*FaxList.FAX_PAGE+1):0}–${nf(Math.min(total,(page+1)*FaxList.FAX_PAGE))}건</span>
@@ -1217,7 +1258,8 @@ function faxViewer(f,url){
   $('#sheetForm').innerHTML='';
   $('#sheetView').innerHTML=`<div class="fv-bar">
     <input id="fvTitle" data-fax-title="${f.id}" value="${esc(f.title||'')}" placeholder="문서명을 입력하세요" aria-label="문서명">
-    <input id="fvKeyword" data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="검색어 (담당자·거래처)" aria-label="검색어">
+    <input id="fvKeyword" data-fax-keyword="${f.id}" value="${esc(f.keyword||'')}" placeholder="${isBucheonFax(f)&&staffColumnOn()?'재해자':'검색어 (담당자·거래처)'}" aria-label="검색어">
+    ${isBucheonFax(f)&&staffColumnOn()?`<input id="fvStaff" data-fax-staff="${f.id}" value="${esc(f.staff_name||'')}" placeholder="담당자" aria-label="담당자">`:''}
     <button class="btn primary" data-act="fax-save" data-id="${f.id}">저장</button></div>
   <div class="fv-frame" id="fvFrame"><div class="fv-load">문서를 여는 중…</div></div>
   <p class="fv-hint">${esc(f.from_number||'')}${f.from_number?' · ':''}${esc(dt(f.received_at))}${f.size_bytes?' · '+esc(fsize(f.size_bytes)):''} &nbsp;·&nbsp; 칸을 벗어나기만 해도 저장돼요.</p>
@@ -1698,8 +1740,9 @@ document.addEventListener('click',async e=>{
       if(!f.is_read){await sb.rpc('mark_fax_read',{p_id:id});await load()}break}
     case'fax-newtab':if(faxViewUrl)window.open(faxViewUrl,'_blank');break;
     case'fax-save':{
-      const t=$('#fvTitle'),k=$('#fvKeyword');
+      const t=$('#fvTitle'),k=$('#fvKeyword'),st=$('#fvStaff');
       await q(sb.rpc('fax_update',{p_id:id,p_title:t?t.value.trim():null,p_keyword:k?k.value.trim():null,p_folder:null}));
+      if(st)await q(sb.rpc('fax_staff_update',{p_id:id,p_staff_name:st.value.trim()}));
       $('#sheetTitle').textContent=(t&&t.value.trim())||'팩스 보기';
       toast('저장했어요');await load();break}
     case'fax-read':await q(sb.rpc('mark_fax_read',{p_id:id}));await load();break;
@@ -1747,6 +1790,7 @@ document.addEventListener('change',async e=>{
     box.querySelectorAll('[data-fax-sel]').forEach(i=>{on?ui.faxSel.add(i.dataset.faxSel):ui.faxSel.delete(i.dataset.faxSel)});render();return}
   if(e.target.dataset.faxTitle){try{await q(sb.rpc('fax_update',{p_id:e.target.dataset.faxTitle,p_title:e.target.value.trim(),p_keyword:null,p_folder:null}));toast('저장했어요');await load()}catch(err){toast(errMsg(err))}}
   if(e.target.dataset.faxKeyword){try{await q(sb.rpc('fax_update',{p_id:e.target.dataset.faxKeyword,p_title:null,p_keyword:e.target.value.trim(),p_folder:null}));toast('저장했어요');await load()}catch(err){toast(errMsg(err))}}
+  if(e.target.dataset.faxStaff){try{await q(sb.rpc('fax_staff_update',{p_id:e.target.dataset.faxStaff,p_staff_name:e.target.value.trim()}));toast('저장했어요');await load()}catch(err){toast(errMsg(err))}}
   if(e.target.id==='faxQ'){ui.faxQ=e.target.value;ui.faxPage=0;clearTimeout(faxSearchTimer);faxSearchTimer=setTimeout(()=>load().catch(()=>{}),300)}
   if(e.target.dataset.role){try{await q(sb.from('profiles').update({client_role:e.target.value}).eq('id',e.target.dataset.role));toast('권한을 바꿨어요');await load()}catch(err){toast(errMsg(err))}}
   if(e.target.dataset.link){try{await q(sb.from('profiles').update({client_id:e.target.value||null}).eq('id',e.target.dataset.link));toast('연결했어요');await load()}catch(err){toast(errMsg(err))}}
