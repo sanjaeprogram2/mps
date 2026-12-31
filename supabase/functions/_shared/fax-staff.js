@@ -188,14 +188,37 @@ export function isBucheonFax(fax, bucheonId) {
   return Boolean(bucheonId) && String(fax?.client_id || "") === String(bucheonId);
 }
 
-/** 부천 검색어에는 재해자 이름. 다른 지사 재해자면 이름 뒤에 (지사)를 붙인다. */
+const BUCHEON_KEYWORD_BRANCHES = new Set([
+  "금정", "금천", "남구로", "노원", "부천", "부평", "성남", "수원", "시흥", "안산", "안양", "하남",
+]);
+
+/** 부천 검색어에는 재해자 이름. 다른 지사 재해자면 '김관재(금천)'처럼 '지사'를 뺀 지사명을 붙인다. */
 export function victimKeywordPatch(fax, item, faxBranch) {
   if (fax?.keyword_manual === true) return null;
   const current = String(fax?.keyword || "").trim();
   if (current) return null;
-  const name = displayVictimName(item, faxBranch);
-  if (!name) return null;
-  return { keyword: name };
+  const original = String(item?.victim_name || "").trim();
+  if (!original) return null;
+  const short = (v) => {
+    let s = String(v || "").trim();
+    const wrapped = s.match(/^[(（]\s*(.*?)\s*[)）]$/);
+    if (wrapped) s = wrapped[1].trim();
+    return shortBranch(s).replace(/\s*지사$/, "").trim();
+  };
+  const victim = short(item?.victim_branch);
+  const receiving = short(faxBranch);
+  // 이름에 이미 지사 표시가 붙어 있으면 다시 붙이지 않고 표시만 맞춘다.
+  const attached = original.match(/^(.+?)\s*[(（]\s*([^()（）]+?)\s*[)）]$/);
+  if (attached) {
+    const suffix = short(attached[2]);
+    const raw = attached[2].trim();
+    if (suffix && (suffix === victim || (!victim && (suffix === receiving || /지사$/.test(raw) || BUCHEON_KEYWORD_BRANCHES.has(suffix))))) {
+      if (victim) return { keyword: receiving && victim === receiving ? attached[1].trim() : attached[1].trim() + "(" + victim + ")" };
+      return { keyword: attached[1].trim() + "(" + suffix + ")" };
+    }
+  }
+  if (victim && receiving && victim !== receiving) return { keyword: original + "(" + victim + ")" };
+  return { keyword: original };
 }
 
 /** 부천 담당자 칸. 비어 있고 직원이 손대지 않았을 때만. */

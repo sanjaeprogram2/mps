@@ -88,7 +88,7 @@ describe("이름 조회로 채울 칸", () => {
   });
   it("부천은 검색어에 재해자 이름, 담당자 칸에 담당자. 다른 지사 재해자면 (지사)", () => {
     const p = titleNamePatches({ client_id: BUCHEON, keyword: "", staff_name: "" }, { victim_name: "김관재", victim_branch: "금천지사", staff_name: "김민수" }, "부천지사", BUCHEON);
-    assert.deepEqual(p.keyword, { keyword: "김관재(금천지사)" });
+    assert.deepEqual(p.keyword, { keyword: "김관재(금천)" });
     assert.deepEqual(p.staff, { staff_name: "김민수" });
     const q = titleNamePatches({ client_id: BUCHEON, keyword: "이상용", keyword_manual: false, staff_name: "" }, { victim_name: "이상용", victim_branch: "부천지사", staff_name: "박희빈" }, "부천지사", BUCHEON);
     assert.equal(q.keyword, null);
@@ -169,6 +169,18 @@ describe("이름 조회 실행", () => {
     await syncStaffKeywords(h.deps);
     assert.deepEqual(h.calls.keywords, [["b", "최성일"]]);
     assert.deepEqual(h.calls.staff, [["b", "김석운"]]);
+  });
+
+  it("이름 조회로 찾은 다른 지사 재해자도 부천 검색어에 '이름(금천)'으로 넣는다", async () => {
+    for (const branch of ["금천지사", "금천", "(금천)"]) {
+      const h = harness({
+        faxes: [{ id: "b", client_id: "bc", title: "김관재(금천) 소견서", keyword: "" }],
+        answers: { 김관재: unique("김관재", branch, "김민수") },
+      });
+      await syncStaffKeywords(h.deps);
+      assert.deepEqual(h.calls.keywords, [["b", "김관재(금천)"]], branch);
+      assert.deepEqual(h.calls.staff, [["b", "김민수"]], branch);
+    }
   });
 
   it("동명이인(ambiguous)이나 없음이면 쓰지 않지만 다시 조회하지 않는다", async () => {
