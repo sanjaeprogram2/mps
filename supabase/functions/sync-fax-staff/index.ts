@@ -266,6 +266,68 @@ Deno.serve(async (req) => {
         }
         return { error: null };
       },
+      // 문서명 이름으로 담당자 찾기. 기록 칸이 없으면 조회하지 않는다.
+      listTitleNameCandidates: async (cutoff: string) => {
+        const cols = "id,client_id,keyword,title,title_auto,title_manual,received_at,folder,staff_name,staff_name_manual,keyword_manual";
+        const { data, error } = await sb.from("faxes")
+          .select(cols)
+          .gte("received_at", cutoff)
+          .neq("folder", "trash")
+          .not("title", "is", null)
+          .neq("title", "")
+          .or("keyword.is.null,keyword.eq.,staff_name.is.null,staff_name.eq.")
+          .order("received_at", { ascending: true })
+          .limit(500);
+        if (error) return { error };
+        const rows = ((data || []) as unknown) as Array<{ id: string }>;
+        if (!rows.length) return { rows: [] };
+        const checks = await sb.from("fax_staff_checks")
+          .select("fax_id,first_checked_at,erp_match,erp_doc_kind,title_name_lookup_at")
+          .in("fax_id", rows.map((r: { id: string }) => r.id));
+        if (checks.error) return { error: checks.error };
+        const byId = new Map((checks.data || []).map((c: { fax_id: string }) => [String(c.fax_id), c]));
+        return {
+          rows: rows.map((r: { id: string }) => {
+            const a = byId.get(String(r.id)) as { first_checked_at?: string | null; erp_match?: string | null; erp_doc_kind?: string | null; title_name_lookup_at?: string | null } | undefined;
+            return {
+              ...r,
+              first_checked_at: a?.first_checked_at || null,
+              erp_match: a?.erp_match || null,
+              erp_doc_kind: a?.erp_doc_kind || null,
+              title_name_lookup_at: a?.title_name_lookup_at || null,
+            };
+          }),
+        };
+      },
+      lookupVictims: async (target: string, signature: string) => {
+        const res = await fetch(target, {
+          method: "GET",
+          headers: { "X-MPS-Signature": signature },
+          signal: AbortSignal.timeout(ERP_TIMEOUT_MS),
+        });
+        let body = null;
+        try { body = await res.json(); } catch (_) { body = null; }
+        return { ok: res.ok, status: res.status, body };
+      },
+      markTitleNameLookedUp: async (id: string, at: string) => {
+        const ins = await sb.from("fax_staff_checks").upsert(
+          [{ fax_id: id, first_checked_at: at }],
+          { onConflict: "fax_id", ignoreDuplicates: true },
+        );
+        if (ins.error) return { error: ins.error };
+        const { error } = await sb.from("fax_staff_checks").update({ title_name_lookup_at: at }).eq("fax_id", id);
+        return { error };
+      },
+      getTitleNameLookupState: async () => {
+        const { data, error } = await sb.from("fax_staff_sync").select("title_name_lookup_missing_until").eq("id", "default").maybeSingle();
+        if (error) return { missing: true };
+        const until = data?.title_name_lookup_missing_until ? Date.parse(String(data.title_name_lookup_missing_until)) : NaN;
+        return { missing: Number.isFinite(until) && until > Date.now() };
+      },
+      saveTitleNameLookupMissing: async (until: string) => {
+        const { error } = await sb.from("fax_staff_sync").update({ title_name_lookup_missing_until: until }).eq("id", "default");
+        return { error };
+      },
       markChecked: async (ids: string[], at: string) => {
         // 처음 조회 시각(24시간 규칙)은 처음 한 번만 남기고, 마지막 확인 시각은 매번 갱신한다.
         const ins = await sb.from("fax_staff_checks").upsert(

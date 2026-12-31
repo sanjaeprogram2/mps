@@ -140,3 +140,44 @@ describe("부천 담당자 칸", () => {
     assert.deepEqual(keywordPatch({ keyword: "" }, "박희빈"), { keyword: "박희빈" });
   });
 });
+
+describe("부천 검색어의 다른 지사 표시", () => {
+  it("ERP victim_branch 의 '지사'를 떼고, 이미 짧은 표시면 그대로 쓴다", () => {
+    for (const branch of ["금천지사", "금천", "(금천)", "(금천지사)", "공정노무법인 금천지사"]) {
+      assert.deepEqual(
+        victimKeywordPatch({ keyword: "" }, { victim_name: "김관재", victim_branch: branch }, "공정노무법인 부천지사"),
+        { keyword: "김관재(금천)" },
+        branch,
+      );
+    }
+  });
+  it("이름에 이미 다른 지사 표시가 있으면 중복해서 붙이지 않는다", () => {
+    assert.deepEqual(victimKeywordPatch({ keyword: "" }, { victim_name: "김관재(금천)", victim_branch: "금천지사" }, "부천지사"), { keyword: "김관재(금천)" });
+    assert.deepEqual(victimKeywordPatch({ keyword: "" }, { victim_name: "김관재(금천지사)", victim_branch: "(금천)" }, "부천지사"), { keyword: "김관재(금천)" });
+    assert.deepEqual(victimKeywordPatch({ keyword: "" }, { victim_name: "김관재(금천지사)" }, "부천지사"), { keyword: "김관재(금천)" });
+    assert.deepEqual(victimKeywordPatch({ keyword: "" }, { victim_name: "김금순(530902)", victim_branch: "부천" }, "부천지사"), { keyword: "김금순(530902)" });
+  });
+  it("같은 지사면 표시를 붙이지 않고, 직원이 쓴 검색어는 건드리지 않는다", () => {
+    for (const branch of ["부천지사", "부천", "(부천)"]) {
+      assert.deepEqual(victimKeywordPatch({ keyword: "" }, { victim_name: "김관재", victim_branch: branch }, "공정노무법인 부천지사"), { keyword: "김관재" });
+    }
+    const item = { victim_name: "김관재", victim_branch: "금천지사" };
+    assert.equal(victimKeywordPatch({ keyword: "직원값" }, item, "부천지사"), null);
+    assert.equal(victimKeywordPatch({ keyword: "", keyword_manual: true }, item, "부천지사"), null);
+  });
+  it("ERP 결과 동기화에서도 부천 검색어에 '김관재(금천)'을 넣는다", async () => {
+    const h = harness({
+      faxes: [
+        { id: "b", client_id: BUCHEON, received_at: "2026-12-30T00:10:00Z" },
+        { id: "c", client_id: BUCHEON, received_at: "2026-12-30T00:11:00Z" },
+      ],
+      items: [
+        matched("b", { victim_name: "김관재", victim_branch: "금천지사" }),
+        matched("c", { victim_name: "김관재", victim_branch: "(금천)" }),
+      ],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.faxes.get("b").keyword, "김관재(금천)");
+    assert.equal(h.faxes.get("c").keyword, "김관재(금천)");
+  });
+});
