@@ -149,6 +149,15 @@ function harness(opts = {}) {
     },
     setBackoff: async (until) => { state.backoff.push(until); checkpoint = { ...checkpoint, backoff_until: until }; return {}; },
     saveScan: async (scan) => { state.scan.push(scan); checkpoint = { ...checkpoint, ...scan }; return {}; },
+    saveRecheckAt: async (at) => { state.rechecks = [...(state.rechecks || []), at]; checkpoint = { ...checkpoint, last_recheck_at: at }; return {}; },
+    saveErpAnswers: async (rows) => {
+      state.answers = [...(state.answers || []), ...rows];
+      for (const row of rows) {
+        const f = faxes.get(row.fax_id);
+        if (f) Object.assign(f, { erp_match: row.erp_match, erp_doc_kind: row.erp_doc_kind, erp_staff_empty: row.erp_staff_empty, erp_answered_at: now });
+      }
+      return {};
+    },
   };
   return { deps, calls, faxes, checks, lastChecks, state, get checkpoint() { return checkpoint; } };
 }
@@ -172,7 +181,7 @@ describe("결과 동기화", () => {
     assert.equal(h.calls.unlock, 1);
   });
 
-  it("대상 중 가장 오래된 수신 시각으로 한 번만 부르고, 새 팩스의 빈 칸만 채운다", async () => {
+  it("저장된 since 로 한 번만 부르고, 새 팩스의 빈 칸만 채운다", async () => {
     const h = harness({
       faxes: [
         { id: "old", received_at: "2026-12-29T00:00:00Z" },
@@ -184,7 +193,7 @@ describe("결과 동기화", () => {
     });
     const r = await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
-    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A10%3A00.000Z&limit=50$/);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A00%3A00.000Z&limit=50$/);
     assert.equal(r.updated, 2);
     assert.deepEqual(h.calls.keywords.map((k) => k.id).sort(), ["a", "b"]);
     assert.equal(h.faxes.get("manual").keyword, "김민수");
@@ -206,7 +215,7 @@ describe("결과 동기화", () => {
     assert.equal(h.faxes.get("t").title, "");
     assert.deepEqual(h.calls.learned, []);
     assert.equal(h.faxes.get("a").keyword, "안재훈");
-    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A10%3A00.000Z/);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A00%3A00.000Z/);
   });
 
   it("보관함(archive) 팩스는 휴지통이 아니므로 채운다", async () => {
@@ -312,7 +321,7 @@ describe("결과 동기화", () => {
     assert.equal(h.checks.get("a"), WED);
   });
 
-  it("처음 조회 뒤 24시간이 지난 팩스는 대상에서 빠지고, 그 수신 시각이 조회 시작을 묶지 않는다", async () => {
+  it("처음 조회 뒤 24시간이 지난 팩스는 대상에서 빠지고, 조회 시작은 저장된 since 다", async () => {
     const h = harness({
       faxes: [
         { id: "stuck", received_at: "2026-12-30T00:05:00Z" },
@@ -323,7 +332,7 @@ describe("결과 동기화", () => {
     });
     const r = await syncStaffKeywords(h.deps);
     assert.equal(r.expired, 1);
-    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A40%3A00.000Z/);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A00%3A00.000Z/);
     assert.equal(h.faxes.get("b").keyword, "안재훈");
   });
 
@@ -339,7 +348,9 @@ describe("결과 동기화", () => {
     const r1 = await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
     assert.equal(r1.partial, true);
-    assert.equal(h.checkpoint.scan_cursor, "2026-12-30T00:20:00Z");
+    // 증분 조회는 scan_cursor 대신 since 를 next_since 로 옮겨 다음 쪽을 이어 본다.
+    assert.equal(h.checkpoint.since, "2026-12-30T00:20:00.000Z");
+    assert.equal(h.checkpoint.scan_cursor, null);
     assert.equal(h.checks.has("late"), false);
     await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 2);
@@ -361,8 +372,8 @@ describe("ERP since 한도와 긴 연휴", () => {
       items: [matched("tue")],
     });
     const r = await syncStaffKeywords(h.deps);
-    // 한도 밖(fri)은 이번 확인 대상에서 빠지므로 since 는 한도 안의 tue 수신 시각이다.
-    assert.match(h.calls.urls[0], /since=2027-02-09T02%3A00%3A00.000Z/);
+    // 저장된 since 가 한도보다 오래되면 볼 수 있는 구간(한도)부터 본다.
+    assert.match(h.calls.urls[0], /since=2027-02-08T01%3A00%3A00.000Z/);
     assert.equal(r.beyond_lookback, 1);
     assert.equal(h.faxes.get("tue").keyword, "안재훈");
     assert.equal(h.checks.has("fri"), false);
@@ -378,7 +389,7 @@ describe("ERP since 한도와 긴 연휴", () => {
     });
     const r = await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
-    assert.match(h.calls.urls[0], /since=2027-02-05T10%3A00%3A00.000Z/);
+    assert.match(h.calls.urls[0], /since=2027-02-05T00%3A00%3A00.000Z/);
     assert.equal(r.beyond_lookback, 0);
     assert.equal(h.faxes.get("fri").keyword, "안재훈");
   });
@@ -392,7 +403,7 @@ describe("ERP since 한도와 긴 연휴", () => {
       items: [matched("mon")],
     });
     await syncStaffKeywords(h.deps);
-    assert.match(h.calls.urls[0], /since=2027-09-13T09%3A30%3A00.000Z/);
+    assert.match(h.calls.urls[0], /since=2027-09-13T00%3A00%3A00.000Z/);
     assert.equal(h.faxes.get("mon").keyword, "안재훈");
   });
 
@@ -413,7 +424,7 @@ describe("ERP since 한도와 긴 연휴", () => {
 describe("ERP 호출 줄이기", () => {
   const oldBlank = { id: "old", received_at: "2026-12-30T00:05:00Z", first: "2026-12-30T00:50:00Z" };
 
-  it("결과가 없던 후보는 15분 안에 다시 묻지 않는다", async () => {
+  it("결과가 없던 후보만 있어도 증분 조회는 저장된 since 로 한 번 한다", async () => {
     const h = harness({
       faxes: [{ id: "old", received_at: oldBlank.received_at }],
       checks: { old: "2026-12-30T00:50:00Z" },
@@ -421,8 +432,8 @@ describe("ERP 호출 줄이기", () => {
       items: [],
     });
     const r = await syncStaffKeywords(h.deps);
-    assert.equal(r.skipped, "recheck_wait");
-    assert.equal(h.calls.urls.length, 0);
+    assert.equal(h.calls.urls.length, 1);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A00%3A00.000Z/);
   });
 
   it("마지막 확인 뒤 15분이 지나면 다시 한 번 확인한다", async () => {
@@ -438,7 +449,7 @@ describe("ERP 호출 줄이기", () => {
     assert.equal(h.checks.get("old"), "2026-12-30T00:40:00Z");
   });
 
-  it("새 후보가 있으면 15분 안이라도 부르고, since 는 새 후보의 수신 시각이다", async () => {
+  it("새 후보가 있어도 since 는 저장된 since 이고, 오래된 빈 건에 묶이지 않는다", async () => {
     const h = harness({
       faxes: [
         { id: "old", received_at: "2026-12-30T00:05:00Z" },
@@ -450,17 +461,17 @@ describe("ERP 호출 줄이기", () => {
     });
     await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
-    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A55%3A00.000Z/);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A00%3A00.000Z/);
     assert.equal(h.faxes.get("fresh").keyword, "안재훈");
   });
 
-  it("ERP 타임아웃이 나면 10분 쉬는 시각을 남기고, 그동안 ERP 를 부르지 않는다", async () => {
+  it("ERP 타임아웃이 나면 9분 쉬는 시각을 남기고, 그동안 ERP 를 부르지 않는다", async () => {
     const err = new Error("timed out");
     err.name = "TimeoutError";
     const h = harness({ faxes: [{ id: "a", received_at: "2026-12-30T00:10:00Z" }], erpThrow: err });
     const r = await syncStaffKeywords(h.deps);
     assert.equal(r.skipped, "erp_timeout");
-    assert.deepEqual(h.state.backoff, ["2026-12-30T01:10:00.000Z"]);
+    assert.deepEqual(h.state.backoff, ["2026-12-30T01:09:00.000Z"]);
     const r2 = await syncStaffKeywords(h.deps);
     assert.equal(r2.skipped, "backoff");
     assert.equal(h.calls.urls.length, 1);
@@ -510,5 +521,135 @@ describe("ERP 호출 줄이기", () => {
     });
     await syncStaffKeywords(h.deps);
     assert.equal(h.calls.urls.length, 1);
+  });
+});
+
+describe("재해자 없는 문서 제외와 since 전진", () => {
+  const info = (id, extra = {}) => ({ mps_doc_id: id, match: "info", staff_name: "", victim_name: "", doc_kind: "개인정보 없는 안내문", updated_at: "2026-12-30T00:30:00Z", ...extra });
+
+  it("FAX수신알림 제목은 반복 확인에서 빠지고, 오래된 수신 시각이 since 를 끌어내리지 않는다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [
+        { id: "notice", title: "FAX수신알림(발)", received_at: "2026-12-30T00:05:00Z" },
+        { id: "fresh", received_at: "2026-12-30T00:55:00Z" },
+      ],
+      checks: { notice: "2026-12-30T00:10:00Z" },
+      lastChecks: { notice: "2026-12-30T00:10:00Z" },
+      items: [matched("fresh")],
+      next_since: "2026-12-30T00:58:00Z",
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.excluded, 1);
+    assert.equal(h.calls.urls.length, 1);
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A50%3A00.000Z/);
+    assert.equal(h.faxes.get("fresh").keyword, "안재훈");
+    assert.equal(h.checkpoint.since, "2026-12-30T00:58:00.000Z");
+  });
+
+  it("ERP 가 미연결(info)로 답한 뒤 2시간이 지나면 반복 확인에서 빠진다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7, last_recheck_at: "2026-12-30T00:55:00Z" },
+      faxes: [{ id: "m", title: "마이데이터 제공 요구서", received_at: "2026-12-30T00:01:00Z", erp_match: "info", erp_doc_kind: "기타", erp_staff_empty: true }],
+      checks: { m: "2026-12-29T10:45:00Z" },
+      lastChecks: { m: "2026-12-30T00:40:00Z" },
+      items: [],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.excluded, 1);
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(r.mode, "incremental");
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A50%3A00.000Z/);
+  });
+
+  it("미연결 답이라도 첫 확인 뒤 2시간 안이면 아직 대상이다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7, last_recheck_at: "2026-12-30T00:55:00Z" },
+      faxes: [{ id: "u", received_at: "2026-12-30T00:05:00Z", erp_match: "unclassified", erp_staff_empty: true }],
+      checks: { u: "2026-12-30T00:10:00Z" },
+      lastChecks: { u: "2026-12-30T00:40:00Z" },
+      items: [],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.excluded, 0);
+    assert.equal(r.candidates, 1);
+  });
+
+  it("matched 인데 담당자가 빈 답도 2시간 뒤에는 빠진다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [{ id: "s", received_at: "2026-12-30T00:01:00Z", erp_match: "matched", erp_staff_empty: true }],
+      checks: { s: "2026-12-29T10:00:00Z" },
+      lastChecks: { s: "2026-12-29T10:00:00Z" },
+      items: [],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.excluded, 1);
+  });
+
+  it("결과에서 뺀 팩스도 나중에 ERP 결과가 matched 로 다시 나오면 빈 칸만 채운다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [
+        { id: "linked", received_at: "2026-12-30T00:01:00Z", erp_match: "unclassified", erp_staff_empty: true },
+        { id: "staff", keyword: "직원이 씀", received_at: "2026-12-30T00:02:00Z", erp_match: "unclassified", erp_staff_empty: true },
+      ],
+      checks: { linked: "2026-12-29T10:00:00Z", staff: "2026-12-29T10:00:00Z" },
+      items: [matched("linked"), matched("staff")],
+      next_since: "2026-12-30T00:59:00Z",
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.faxes.get("linked").keyword, "안재훈");
+    assert.equal(h.faxes.get("staff").keyword, "직원이 씀");
+  });
+
+  it("결과가 비어 있는 후보는 ERP 답을 저장한다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:00:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [{ id: "n", received_at: "2026-12-30T00:10:00Z" }],
+      items: [info("n")],
+    });
+    await syncStaffKeywords(h.deps);
+    assert.deepEqual(h.state.answers, [{ fax_id: "n", erp_match: "info", erp_doc_kind: "개인정보 없는 안내문", erp_staff_empty: true }]);
+  });
+
+  it("확인했지만 아직 빈 후보는 한 시간에 한 번만 뒤로 돌아가 본다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [{ id: "p", received_at: "2026-12-30T00:20:00Z", erp_match: "matched", erp_staff_empty: false }],
+      checks: { p: "2026-12-30T00:25:00Z" },
+      lastChecks: { p: "2026-12-30T00:30:00Z" },
+      items: [],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.mode, "recheck");
+    assert.match(h.calls.urls[0], /since=2026-12-30T00%3A10%3A00.000Z/);
+    assert.equal(h.checkpoint.since, "2026-12-30T00:50:00.000Z");
+    const r2 = await syncStaffKeywords(h.deps);
+    assert.equal(r2.mode, "incremental");
+    assert.match(h.calls.urls[1], /since=2026-12-30T00%3A50%3A00.000Z/);
+  });
+
+  it("since 보다 먼저 받은 새 팩스가 아직 확인되지 않았으면 한 번 뒤로 돌아가 본다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [{ id: "missed", received_at: "2026-12-30T00:30:00Z" }],
+      items: [matched("missed")],
+    });
+    const r = await syncStaffKeywords(h.deps);
+    assert.equal(r.mode, "recheck");
+    assert.equal(h.calls.urls.length, 1);
+    assert.equal(h.faxes.get("missed").keyword, "안재훈");
+  });
+
+  it("결과가 없으면 since 를 지금 시각으로 옮기지 않는다", async () => {
+    const h = harness({
+      checkpoint: { since: "2026-12-30T00:50:00.000Z", cutoff: "2026-12-30T00:00:00.000Z", erp_lookback_days: 7 },
+      faxes: [{ id: "a", received_at: "2026-12-30T00:55:00Z" }],
+      items: [],
+      next_since: "2026-12-30T00:50:00Z",
+    });
+    await syncStaffKeywords(h.deps);
+    assert.equal(h.checkpoint.since, "2026-12-30T00:50:00.000Z");
   });
 });
