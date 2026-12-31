@@ -18,6 +18,7 @@ function json(body: unknown, status = 200) {
 
 const FAX_COLUMNS = "id,client_id,keyword,title,title_auto,title_learned,received_at,folder";
 const FAX_COLUMNS_STAFF = FAX_COLUMNS + ",staff_name,staff_name_manual,keyword_manual";
+const FAX_COLUMNS_TITLE_MANUAL = FAX_COLUMNS_STAFF + ",title_manual";
 const BUCHEON_CLIENT_NAME = "공정노무법인 부천지사";
 
 Deno.serve(async (req) => {
@@ -48,6 +49,8 @@ Deno.serve(async (req) => {
   const secret = Deno.env.get("ERP_INTAKE_SECRET") || "";
   const intakeUrl = resolveIntakeUrl(Deno.env.get("ERP_INTAKE_URL") || "https://gjsupport.xyz");
   let lockToken = "";
+  // title_manual 칸(마이그레이션)이 있는지. getFaxes 가 그 칸을 읽으면 true.
+  let titleManualReady = false;
 
   try {
     const result = await syncStaffKeywords({
@@ -184,6 +187,11 @@ Deno.serve(async (req) => {
         return { ok: res.ok, status: res.status, body };
       },
       getFaxes: async (ids: string[]) => {
+        const manual = await sb.from("faxes").select(FAX_COLUMNS_TITLE_MANUAL).in("id", ids);
+        if (!manual.error) {
+          titleManualReady = true;
+          return { rows: manual.data || [] };
+        }
         const staff = await sb.from("faxes").select(FAX_COLUMNS_STAFF).in("id", ids);
         if (!staff.error) return { rows: staff.data || [] };
         const { data, error } = await sb.from("faxes").select(FAX_COLUMNS).in("id", ids);
@@ -222,6 +230,25 @@ Deno.serve(async (req) => {
           .neq("folder", "trash")
           .eq("staff_name_manual", false)
           .or("staff_name.is.null,staff_name.eq.");
+        return { error };
+      },
+      get titleManualReady() { return titleManualReady; },
+      // 부천 문서명. 읽은 문서명과 지금 문서명이 같을 때만 바꾼다. 직원이 고친 문서명(title_manual)은 바꾸지 않는다.
+      saveBucheonTitle: async (
+        id: string,
+        patch: { title: string; title_auto: boolean },
+        previous: string,
+        opt?: { manualColumn?: boolean },
+      ) => {
+        let query = sb.from("faxes").update(patch).eq("id", id).neq("folder", "trash");
+        if (previous) {
+          if (!opt || !opt.manualColumn) return { error: null };
+          query = query.eq("title", previous).eq("title_auto", true).eq("title_manual", false);
+        } else {
+          query = query.or("title.is.null,title.eq.");
+          if (opt && opt.manualColumn) query = query.eq("title_manual", false);
+        }
+        const { error } = await query;
         return { error };
       },
       saveTitle: async (id: string, patch: { title: string; title_auto: boolean }) => {

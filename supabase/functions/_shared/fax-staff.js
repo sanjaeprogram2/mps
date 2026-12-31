@@ -214,6 +214,181 @@ export function faxNeedsFill(fax, bucheonId) {
   return isBlank(fax?.staff_name);
 }
 
+/**
+ * 부천지사 문서명 규칙(대표 확정, 12/31).
+ * ERP 결과 item 의 항목만으로 만든다. ERP title_suggestion 은 쓰지 않는다
+ * (이름이 빠지거나, 지사명이 '금천지사'로 붙거나, 병원 전화번호가 붙는 문제가 있다).
+ * 확실하게 만들 수 없으면 빈 문자열을 돌려주고, 그때는 아무것도 쓰지 않는다.
+ */
+
+/** 부천 문서명에 쓰는 재해자 이름. 다른 지사 재해자면 '김관재(금천)'처럼 짧은 지사명을 붙인다. */
+export function bucheonDisplayName(item, faxBranch) {
+  const name = String(item?.victim_name || "").trim();
+  if (!name) return "";
+  const short = (v) => shortBranch(v).replace(/\s*지사$/, "").trim();
+  const victim = short(item?.victim_branch);
+  const doc = short(item?.doc_branch) || short(faxBranch);
+  if (victim && doc && victim !== doc) return name + "(" + victim + ")";
+  return name;
+}
+
+/** 병원명에서 전화번호, 근로복지공단, 지사명 같은 군더더기를 뺀다. */
+export function cleanHospitalName(value) {
+  let s = String(value || "");
+  s = s.replace(/[\(（\[][^\)）\]]*(?:\d{2,4}\s*[-–)]\s*\d{3,4}\s*[-–]\s*\d{4}|전화|TEL)[^\)）\]]*[\)）\]]/gi, " ");
+  s = s.replace(/\(?\d{2,4}\s*[-–]\s*\d{3,4}\s*[-–]\s*\d{4}\)?/g, " ");
+  s = s.replace(/근로복지공단/g, " ");
+  s = s.replace(/[\(（]\s*\S*지사\s*[\)）]/g, " ");
+  return s.replace(/\s+/g, "").trim();
+}
+
+function insuranceWord(value) {
+  const s = String(value || "").replace(/\s+/g, "");
+  if (s === "고용" || s === "고용보험") return "고용보험";
+  if (s === "산재" || s === "산재보험") return "산재보험";
+  return "";
+}
+
+const GENERIC_DOC_KINDS = new Set(["", "기타", "기타 안내문", "안내문", "미분류", "알 수 없음"]);
+
+/**
+ * 부천 문서명. 만들 수 없으면 "".
+ * item: match, victim_name, victim_branch, doc_branch, doc_kind, doc_sub, insurance,
+ *       exam_type, disease, exam_hospital, decision(선택), doc_detail(선택)
+ */
+export function buildBucheonFaxTitle(item, faxBranch) {
+  if (!item || item.match !== "matched") return "";
+  const who = bucheonDisplayName(item, faxBranch);
+  if (!who) return "";
+  const kind = String(item.doc_kind || "").trim();
+  const sub = String(item.doc_sub || "").trim();
+  const examType = String(item.exam_type || "").trim();
+  const join = (...bits) => bits.map((b) => String(b || "").trim()).filter(Boolean).join(" ");
+
+  // 특진·진찰요구서
+  if (examType) {
+    const hospital = cleanHospitalName(item.exam_hospital);
+    if (!hospital) return "";
+    if (examType === "난청특진") return join(who, "난청특진", hospital);
+    if (/^COPD\s*특진$/.test(examType)) return join(who, "COPD 특진", hospital);
+    const disease = String(item.disease || "").trim();
+    if (!disease) return "";
+    return join(who, disease, examType, hospital);
+  }
+  if (/진찰\s*요구서|특진/.test(kind)) return ""; // 특진인데 종류를 모르면 쓰지 않는다.
+
+  // 자격이력내역서: 보험 구분이 있을 때만. 없으면 ERP 처럼 고용으로 보지 않는다.
+  if (sub === "자격이력" || /자격\s*이력/.test(kind)) {
+    const ins = insuranceWord(item.insurance);
+    if (!ins) return "";
+    return join(who, ins);
+  }
+
+  // 일용근로·노무제공내역서
+  if (sub === "일용근로" || /일용\s*근로|노무\s*제공\s*내역/.test(kind)) {
+    return join(who, "일용근로노무제공내역");
+  }
+
+  // 소견서: 추가상병인지 아닌지 알 수 있을 때만.
+  if (/소견서/.test(kind)) {
+    const hint = kind + " " + sub + " " + String(item.doc_detail || "");
+    if (/추가\s*상병/.test(hint)) return join(who, "추가상병소견서");
+    if (/요양\s*급여\s*신청\s*소견서/.test(hint) || sub === "일반") return join(who, "소견서");
+    return "";
+  }
+
+  // 결정통지서: 결정내용이 있을 때만. 처리결과알림이면 그 이름으로.
+  if (/결정\s*통지서|처리\s*결과\s*알림/.test(kind)) {
+    const decision = String(item.decision || "").replace(/\s+/g, "").trim();
+    if (/처리\s*결과\s*알림/.test(kind)) {
+      const what = String(item.doc_detail || decision || "").trim();
+      return what ? join(who, what, "처리결과알림") : "";
+    }
+    if (!decision) return "";
+    return join(who, decision, "결정통지서");
+  }
+
+  // 보완요청: 문서 내용(예: 소음성난청)을 알 때만.
+  if (/보완\s*요청/.test(kind) || /보완\s*요청/.test(sub)) {
+    const detail = String(item.doc_detail || "").replace(/\s+/g, "").trim();
+    if (!detail) return "";
+    return join(who, detail, "보완요청");
+  }
+
+  // 그 밖의 문서: '{이름} {문서 종류}'
+  if (GENERIC_DOC_KINDS.has(kind)) return "";
+  if (/수신\s*알림/.test(kind)) return "";
+  return join(who, kind);
+}
+
+/**
+ * 아직 이름이 없는 '문서 종류만' 문서명인지.
+ * 부천에 실제로 자동으로 붙던 문서 종류 이름만 인정한다. 목록에 없으면 직원이 쓴 것일 수 있어 바꾸지 않는다.
+ */
+const KIND_ONLY_TITLES = new Set([
+  "자격이력내역서",
+  "자격이력",
+  "노무제공내역서",
+  "일용근로노무제공내역서",
+  "일용근로·노무제공내역서",
+  "진찰요구서",
+  "특별진찰요구서",
+  "소견서",
+  "자료보완요청",
+  "보완요청",
+  "결정통지서",
+  "휴업통지서",
+  "처리결과알림",
+  "본인부담치료비통지서",
+  "보험급여결정통지서",
+]);
+
+export function isKindOnlyTitle(title, victimName) {
+  const t = String(title || "").trim();
+  if (!t) return false;
+  const compact = t.replace(/\s+/g, "");
+  const name = String(victimName || "").replace(/\s+/g, "");
+  if (name && compact.includes(name)) return false;
+  return KIND_ONLY_TITLES.has(compact);
+}
+
+/** 여러 문서가 한 팩스에 묶인 문서명인지. 쉼표로 나뉘어 있으면 한 종류로 바꾸지 않는다. */
+export function isCombinedTitle(title) {
+  return /[,，、]/.test(String(title || ""));
+}
+
+/**
+ * 부천 문서명을 규칙대로 바꿀 수 있는 팩스인지.
+ * - 직원이 고친 문서명(title_manual)은 바꾸지 않는다.
+ * - 비어 있으면 채운다.
+ * - 비어 있지 않으면 자동으로 붙은 문서명(title_auto)이고, 아직 이름이 없는 '문서 종류만' 형태이며,
+ *   여러 문서가 묶이지 않았을 때만 바꾼다.
+ * - title_manual 칸이 아직 없으면(마이그레이션 전) 비어 있지 않은 문서명은 바꾸지 않는다.
+ */
+export function bucheonTitlePatch(fax, item, faxBranch, opts = {}) {
+  if (!fax || fax.title_manual === true) return null;
+  const current = String(fax.title || "").trim();
+  if (current) {
+    if (!opts.manualColumn) return null;
+    if (fax.title_auto !== true) return null;
+    if (isCombinedTitle(current)) return null;
+    if (!isKindOnlyTitle(current, item?.victim_name)) return null;
+  }
+  const next = buildBucheonFaxTitle(item, faxBranch);
+  if (!next || next === current) return null;
+  return { title: next, title_auto: true, previous: current };
+}
+
+/** 부천 팩스이고 문서명 규칙 대상일 수 있는지(후보 목록과 무관하게 이번 결과에 나온 팩스에서 고를 때). */
+export function bucheonTitleMaybeTarget(fax, bucheonId, manualColumn) {
+  if (!isBucheonFax(fax, bucheonId)) return false;
+  if (fax?.title_manual === true) return false;
+  const current = String(fax?.title || "").trim();
+  if (!current) return true;
+  if (!manualColumn) return false;
+  return fax?.title_auto === true;
+}
+
 export function nextCheckpoint(body, fallback) {
   const next = body && body.next_since ? String(body.next_since) : "";
   if (next && Number.isFinite(Date.parse(next))) return next;
@@ -552,12 +727,19 @@ async function runLocked(deps, { log, warn, nowMs }) {
 
   // 빈 칸 채우기. 이번 결과에 나온 팩스 가운데 cutoff 이후, 휴지통이 아닌 것만. 오래된 것부터.
   // 후보 목록에 없던 팩스(반복 확인에서 뺀 팩스 등)도 결과가 새로 나오면 빈 칸만 채운다.
+  // faxes.title_manual 칸이 있을 때만 비어 있지 않은 부천 자동 문서명을 바꾼다.
+  // getFaxes 가 그 칸을 읽은 뒤에 정해지므로 여기서 본다.
+  const titleManualReady = deps.titleManualReady === true;
   const targets = new Map();
   for (const fax of candidates) targets.set(String(fax.id), fax);
   for (const [id, fax] of faxById) {
     if (targets.has(id) || !fax || isTrash(fax)) continue;
     if (!faxIsNewEnough(fax, cutoff)) continue;
-    if (!faxNeedsFill(fax, bucheonId)) continue;
+    if (!faxNeedsFill(fax, bucheonId)) {
+      // 부천은 문서 종류만 있는 자동 문서명도 규칙 대상이다. 이번 결과에 나온 팩스만 보고,
+      // 후보 목록이나 재확인 범위는 넓히지 않는다.
+      if (!bucheonTitleMaybeTarget(fax, bucheonId, titleManualReady)) continue;
+    }
     targets.set(id, fax);
   }
   const ordered = [...targets.values()].sort((a, b) => Date.parse(a.received_at) - Date.parse(b.received_at));
@@ -608,7 +790,23 @@ async function runLocked(deps, { log, warn, nowMs }) {
       else { wrote = true; staffWrote = true; }
     }
     let titleWrote = false;
-    if (!error && deps.saveTitle && item.match === "matched") {
+    if (!error && bucheon) {
+      // 부천: ERP 항목으로 대표 규칙을 직접 만든다. 빈 문서명, 또는 이름이 없는 자동 '문서 종류만' 문서명만 바꾼다.
+      const branch = deps.getBranchName && current.client_id ? await deps.getBranchName(current.client_id) : "";
+      const bPatch = bucheonTitlePatch(current, item, branch, { manualColumn: titleManualReady });
+      if (bPatch) {
+        let r = null;
+        if (deps.saveBucheonTitle) {
+          r = await deps.saveBucheonTitle(id, { title: bPatch.title, title_auto: true }, bPatch.previous, { manualColumn: titleManualReady });
+        } else if (!bPatch.previous && deps.saveTitle) {
+          r = await deps.saveTitle(id, { title: bPatch.title, title_auto: true });
+        }
+        if (r) {
+          if (failed(r)) error = true;
+          else { wrote = true; titleWrote = true; }
+        }
+      }
+    } else if (!error && deps.saveTitle && item.match === "matched") {
       const branch = deps.getBranchName && current.client_id ? await deps.getBranchName(current.client_id) : "";
       const title = buildFaxTitle(item, branch, patterns);
       const tPatch = titlePatch(current, title);
